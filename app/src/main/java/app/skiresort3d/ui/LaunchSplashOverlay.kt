@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -64,13 +65,18 @@ fun LaunchSplashOverlay(onFinished: () -> Unit) {
             ),
         contentAlignment = Alignment.Center,
     ) {
+        val painter = painterResource(id = R.drawable.splash_brand_logo)
+        val logoAspectRatio = painter.intrinsicSize.let { size ->
+            if (size.width > 0f && size.height > 0f) size.width / size.height else 1.42f
+        }
         Image(
-            painter = painterResource(id = R.drawable.brand_logo),
+            painter = painter,
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = Modifier
-                .padding(horizontal = 16.dp)
-                .width(360.dp)
+                .padding(horizontal = 24.dp)
+                .width(240.dp)
+                .aspectRatio(logoAspectRatio)
                 .graphicsLayer { alpha = logoAlpha.value },
         )
     }

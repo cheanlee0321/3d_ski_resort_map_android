@@ -12,6 +12,20 @@ Native **Kotlin + Jetpack Compose** Android companion app (`app.skiresort3d`) fo
 
 ---
 
+## Download APK
+
+<div align="center">
+  <img src="docs/qr/android-apk-qr.png" alt="Android APK Download QR Code" width="180" />
+  <p>
+    <a href="https://github.com/cheanlee0321/3d_ski_resort_map_android-releases/releases/latest/download/app-release.apk"><strong>Download latest <code>app-release.apk</code></strong></a>
+    ·
+    <a href="https://github.com/cheanlee0321/3d_ski_resort_map_android-releases/releases/latest">GitHub Releases</a>
+  </p>
+  <p><sub>Android 8.0+ · Lightweight signed APK — download only the offline 3D resort packs you need (~7–10 MB each) inside the app.</sub></p>
+</div>
+
+---
+
 ## Key Features
 
 - **4 Context-Driven Bottom Tabs**:
