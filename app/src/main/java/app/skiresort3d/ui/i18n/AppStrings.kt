@@ -60,6 +60,7 @@ data class SafetyStrings(
     val ropePermissionNeeded: String,
     val ropeQrDialogTitle: String,
     val ropeQrDialogHint: String,
+    val ropeNextSlotBtn: (Int) -> String,
     val watchExtendLabel: String,
     val watchExtend1hBtn: String,
     val watchExtend2hBtn: String,
@@ -336,6 +337,7 @@ data class AppStrings(
     val ropePermissionNeeded: String get() = safety.ropePermissionNeeded
     val ropeQrDialogTitle: String get() = safety.ropeQrDialogTitle
     val ropeQrDialogHint: String get() = safety.ropeQrDialogHint
+    val ropeNextSlotBtn: (Int) -> String get() = safety.ropeNextSlotBtn
     val watchExtendLabel: String get() = safety.watchExtendLabel
     val watchExtend1hBtn: String get() = safety.watchExtend1hBtn
     val watchExtend2hBtn: String get() = safety.watchExtend2hBtn
@@ -610,6 +612,7 @@ private val ZhTwStrings = AppStrings(
     ropePermissionNeeded = "請允許藍牙掃描與廣播權限以啟用離線安全繩。",
     ropeQrDialogTitle = "掃碼加入離線安全繩",
     ropeQrDialogHint = "請下一位隊友掃描此 QR Code（每位掃完可按「下一個序號」繼續加人）。",
+    ropeNextSlotBtn = { slot -> "下一個序號 (#$slot)" },
     watchExtendLabel = "延長預計收工時間（收工前 15 分鐘會跳通知提醒）",
     watchExtend1hBtn = "延長 +1 小時",
     watchExtend2hBtn = "延長 +2 小時",
@@ -885,6 +888,7 @@ private val JaStrings = AppStrings(
     ropePermissionNeeded = "オフライン安全ロープを使うには Bluetooth 権限が必要です。",
     ropeQrDialogTitle = "QR で安全ロープに参加",
     ropeQrDialogHint = "次の仲間がこの QR コードをスキャンして参加できます。",
+    ropeNextSlotBtn = { slot -> "次のスロット (#$slot)" },
     watchExtendLabel = "下山予定時刻を延長（15 分前に通知でお知らせ）",
     watchExtend1hBtn = "+1 時間延長",
     watchExtend2hBtn = "+2 時間延長",
@@ -1160,6 +1164,7 @@ private val EnStrings = AppStrings(
     ropePermissionNeeded = "Bluetooth permissions are required for the offline safety rope.",
     ropeQrDialogTitle = "Scan to Join Safety Rope",
     ropeQrDialogHint = "Have the next teammate scan this QR code to link into the chain.",
+    ropeNextSlotBtn = { slot -> "Next Slot (#$slot)" },
     watchExtendLabel = "Extend expected return (15-min pre-return reminder)",
     watchExtend1hBtn = "Extend +1h",
     watchExtend2hBtn = "Extend +2h",

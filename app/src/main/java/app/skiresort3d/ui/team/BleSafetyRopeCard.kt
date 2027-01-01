@@ -357,9 +357,10 @@ fun BleSafetyRopeCard(
                     )
                     OutlinedButton(
                         onClick = { BleSafetyRopeService.bumpInviteSlot(context) },
+                        enabled = ropeState.nextInviteSlot < 15,
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Text("下一個序號 (#${(ropeState.nextInviteSlot + 1).coerceIn(1, 15)})", fontSize = 12.sp)
+                        Text(strings.ropeNextSlotBtn((ropeState.nextInviteSlot + 1).coerceIn(1, 15)), fontSize = 12.sp)
                     }
                 }
             },

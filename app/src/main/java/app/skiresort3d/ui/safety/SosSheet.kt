@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -32,6 +34,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +75,7 @@ fun SosSheet(
     localeCode: String,
     strings: AppStrings,
     activeWatchShareUrl: String? = null,
+    isWatchSosMarked: Boolean = false,
     onMarkWatchSos: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -80,7 +84,6 @@ fun SosSheet(
     val batteryPct = remember { readDeviceBatteryPct(context) }
     val nowMs = remember { System.currentTimeMillis() }
     var copiedNotice by remember { mutableStateOf(false) }
-    var watchSosMarked by remember { mutableStateOf(false) }
 
     val sosMessage = remember(resortName, location, batteryPct, nowMs, localeCode, activeWatchShareUrl) {
         SosMessageBuilder.buildSosMessage(
@@ -96,13 +99,16 @@ fun SosSheet(
         )
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = Color.White,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -346,19 +352,18 @@ fun SosSheet(
             if (onMarkWatchSos != null) {
                 Surface(
                     onClick = {
-                        if (!watchSosMarked) {
-                            watchSosMarked = true
+                        if (!isWatchSosMarked) {
                             onMarkWatchSos()
                         }
                     },
-                    color = if (watchSosMarked) Color(0xFFDCFCE7) else Color(0xFFFFF7ED),
-                    border = BorderStroke(1.dp, if (watchSosMarked) Color(0xFF86EFAC) else Color(0xFFFED7AA)),
+                    color = if (isWatchSosMarked) Color(0xFFDCFCE7) else Color(0xFFFFF7ED),
+                    border = BorderStroke(1.dp, if (isWatchSosMarked) Color(0xFF86EFAC) else Color(0xFFFED7AA)),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = if (watchSosMarked) strings.sosWatchMarkedToast else strings.sosMarkWatchBtn,
-                        color = if (watchSosMarked) Color(0xFF166534) else Color(0xFF9A3412),
+                        text = if (isWatchSosMarked) strings.sosWatchMarkedToast else strings.sosMarkWatchBtn,
+                        color = if (isWatchSosMarked) Color(0xFF166534) else Color(0xFF9A3412),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),

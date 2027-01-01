@@ -12,6 +12,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 class AndroidHostBridge(
     private val onRequestOpenResort: (String, String?) -> Unit,
@@ -166,6 +169,21 @@ fun PooledSkiResortWebView(
             WebSlot.EXPLORE -> pool.syncExploreWebView(url, localeCode, callbacks)
             WebSlot.RESORT -> pool.syncResortWebView(url, localeCode, callbacks)
             WebSlot.TUTORIALS -> pool.syncTutorialsWebView(url, localeCode, callbacks)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, webView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> runCatching { webView.onPause() }
+                Lifecycle.Event.ON_RESUME -> runCatching { webView.onResume() }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 

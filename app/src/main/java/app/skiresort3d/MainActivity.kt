@@ -98,9 +98,9 @@ class MainActivity : ComponentActivity() {
                 val scheme = uri.scheme?.lowercase()
                 if (scheme == "skiresort3d") {
                     if (uri.host.equals("join", ignoreCase = true)) {
-                        val normalized = TeamRules.normalizeInviteCode(uri.toString())
-                        val code = normalized.takeIf { it.isNotEmpty() }
-                            ?: uri.pathSegments.firstOrNull()?.trim().orEmpty()
+                        val rawSegment = uri.pathSegments.firstOrNull()?.trim().orEmpty()
+                        val normalized = TeamRules.normalizeInviteCode(rawSegment)
+                        val code = normalized.takeIf { it.isNotEmpty() } ?: rawSegment
                         if (code.isNotEmpty()) pendingTeamInviteCode = code
                     }
                 } else if (scheme == "content" || scheme == "file") {

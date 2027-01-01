@@ -247,7 +247,9 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     private fun stopActiveSharingAndNav(context: Context = appContext) {
         onStopNavigatingTeamRoute()
         val sharing = TeamLocationBridge.state.value
-        if (sharing.isSharing || TeamLocationBridge.startPending) {
+        val hasTeamSharing = (sharing.isSharing && !sharing.teamId.isNullOrBlank()) ||
+            (TeamLocationBridge.startPending && !TeamLocationBridge.pendingTeamId.isNullOrBlank())
+        if (hasTeamSharing) {
             TeamLocationService.stop(context)
         }
     }

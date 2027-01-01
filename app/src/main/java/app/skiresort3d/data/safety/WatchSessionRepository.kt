@@ -7,6 +7,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.FirebaseDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,8 +15,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
@@ -40,6 +44,7 @@ class WatchSessionRepository(
     @Volatile private var lastPublishedLat: Double? = null
     @Volatile private var lastPublishedLon: Double? = null
     @Volatile private var pendingOfflineLocation: WatchLastLocation? = null
+    private val publishInFlight = AtomicBoolean(false)
 
     val isFirebaseAvailable: Boolean
         get() = runCatching { FirebaseApp.getApps(appContext).isNotEmpty() }.getOrDefault(false)
@@ -180,16 +185,26 @@ class WatchSessionRepository(
             return@withContext true
         }
 
+        if (!publishInFlight.compareAndSet(false, true)) {
+            sessionMutex.withLock {
+                if (_activeSession.value?.token == currentToken && _activeSession.value?.isActive == true) {
+                    pendingOfflineLocation = location
+                }
+            }
+            return@withContext false
+        }
         return@withContext try {
             val payload = sessionMutex.withLock {
                 pendingOfflineLocation?.takeIf { it.updatedAtMs > location.updatedAtMs } ?: location
             }
-            FirebaseDatabase.getInstance()
-                .getReference(RTDB_ROOT)
-                .child(currentToken)
-                .child("lastLocation")
-                .setValue(toLocationMap(payload))
-                .await()
+            withTimeout(5_000L) {
+                FirebaseDatabase.getInstance()
+                    .getReference(RTDB_ROOT)
+                    .child(currentToken)
+                    .child("lastLocation")
+                    .setValue(toLocationMap(payload))
+                    .await()
+            }
             sessionMutex.withLock {
                 if (_activeSession.value?.token == currentToken && _activeSession.value?.isActive == true) {
                     lastPublishedAtMs = payload.updatedAtMs
@@ -199,6 +214,13 @@ class WatchSessionRepository(
                 }
             }
             true
+        } catch (_: TimeoutCancellationException) {
+            sessionMutex.withLock {
+                if (_activeSession.value?.token == currentToken && _activeSession.value?.isActive == true) {
+                    pendingOfflineLocation = location
+                }
+            }
+            false
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
@@ -209,6 +231,8 @@ class WatchSessionRepository(
                 }
             }
             false
+        } finally {
+            publishInFlight.set(false)
         }
     }
 
@@ -229,11 +253,13 @@ class WatchSessionRepository(
         val updated = current.copy(expectedReturnAtMs = nextExpectedMs)
         return@withContext try {
             if (isFirebaseAvailable) {
-                FirebaseDatabase.getInstance()
-                    .getReference(RTDB_ROOT)
-                    .child(current.token)
-                    .updateChildren(mapOf("expectedReturnAtMs" to nextExpectedMs))
-                    .await()
+                withTimeoutOrNull(5_000L) {
+                    FirebaseDatabase.getInstance()
+                        .getReference(RTDB_ROOT)
+                        .child(current.token)
+                        .updateChildren(mapOf("expectedReturnAtMs" to nextExpectedMs))
+                        .await()
+                }
             }
             val persisted = sessionMutex.withLock {
                 val latest = _activeSession.value
@@ -272,11 +298,13 @@ class WatchSessionRepository(
         val current = _activeSession.value ?: return@withContext Result.success(Unit)
         return@withContext try {
             if (isFirebaseAvailable) {
-                FirebaseDatabase.getInstance()
-                    .getReference(RTDB_ROOT)
-                    .child(current.token)
-                    .removeValue()
-                    .await()
+                withTimeoutOrNull(5_000L) {
+                    FirebaseDatabase.getInstance()
+                        .getReference(RTDB_ROOT)
+                        .child(current.token)
+                        .removeValue()
+                        .await()
+                }
             }
             sessionMutex.withLock {
                 pendingOfflineLocation = null
@@ -306,11 +334,13 @@ class WatchSessionRepository(
                         "status" to newStatus,
                     )
                     if (endedAtMs != null) patch["endedAtMs"] = endedAtMs
-                    FirebaseDatabase.getInstance()
-                        .getReference(RTDB_ROOT)
-                        .child(current.token)
-                        .updateChildren(patch)
-                        .await()
+                    withTimeoutOrNull(5_000L) {
+                        FirebaseDatabase.getInstance()
+                            .getReference(RTDB_ROOT)
+                            .child(current.token)
+                            .updateChildren(patch)
+                            .await()
+                    }
                 }
                 val result = sessionMutex.withLock {
                     val latest = _activeSession.value

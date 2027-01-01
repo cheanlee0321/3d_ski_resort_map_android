@@ -265,6 +265,14 @@ fun WatchSessionSheet(
                 }
             } else {
                 // Active session panel
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        color = SosRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 val isSos = activeSession.status == WatchSession.STATUS_SOS
                 Surface(
                     color = if (isSos) Color(0xFFFEF2F2) else OfflineGreenBg,

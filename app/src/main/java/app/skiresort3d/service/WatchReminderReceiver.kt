@@ -89,10 +89,12 @@ class WatchReminderReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        withTimeoutOrNull(8_000L) {
+                        val res = withTimeoutOrNull(8_000L) {
                             repo.extendExpectedReturn(60)
                         }
-                        dismissNotification(appCtx)
+                        if (res?.isSuccess == true) {
+                            dismissNotification(appCtx)
+                        }
                     } finally {
                         pendingResult.finish()
                     }
@@ -103,10 +105,12 @@ class WatchReminderReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        withTimeoutOrNull(8_000L) {
+                        val res = withTimeoutOrNull(8_000L) {
                             repo.markSafeReturned()
                         }
-                        dismissNotification(appCtx)
+                        if (res?.isSuccess == true) {
+                            dismissNotification(appCtx)
+                        }
                     } finally {
                         pendingResult.finish()
                     }

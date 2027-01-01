@@ -46,6 +46,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -110,7 +111,13 @@ fun RecordsScreen(
     onDeleteRoute: (RouteEntity) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var selectedMode by remember(defaultActivityType) { mutableStateOf(defaultActivityType) }
+    var userOverrodeMode by rememberSaveable { mutableStateOf(false) }
+    var selectedMode by rememberSaveable { mutableStateOf(defaultActivityType) }
+    LaunchedEffect(defaultActivityType, userOverrodeMode) {
+        if (!userOverrodeMode) {
+            selectedMode = defaultActivityType
+        }
+    }
     var subTab by remember { mutableIntStateOf(0) } // 0 = Tracks, 1 = Routes
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -280,7 +287,10 @@ fun RecordsScreen(
                         recordingIntervalSec = recordingIntervalSec,
                         unitSystem = unitSystem,
                         strings = strings,
-                        onModeSelected = { selectedMode = it },
+                        onModeSelected = {
+                            userOverrodeMode = true
+                            selectedMode = it
+                        },
                         onStart = { onStartRecording(selectedMode) },
                         onPause = onPauseRecording,
                         onResume = onResumeRecording,

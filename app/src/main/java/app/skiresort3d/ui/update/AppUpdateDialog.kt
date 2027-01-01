@@ -22,6 +22,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -58,19 +60,21 @@ fun AppUpdateDialog(
     onDismiss: () -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentCanInstall by rememberUpdatedState(canInstallPackages)
+    val currentLaunchInstall by rememberUpdatedState(onLaunchInstall)
     var hasInstallPermission by remember { mutableStateOf(canInstallPackages()) }
-    var pendingInstallAfterPermission by remember { mutableStateOf(false) }
+    var pendingInstallAfterPermission by rememberSaveable { mutableStateOf(false) }
 
     val isBusy = downloadStatus is AppUpdateDownloadStatus.Downloading ||
         downloadStatus is AppUpdateDownloadStatus.Verifying
 
     LaunchedEffect(downloadStatus) {
         if (downloadStatus is AppUpdateDownloadStatus.ReadyToInstall) {
-            val allowed = canInstallPackages()
+            val allowed = currentCanInstall()
             hasInstallPermission = allowed
             if (allowed) {
                 pendingInstallAfterPermission = false
-                onLaunchInstall(downloadStatus.apkFile)
+                currentLaunchInstall(downloadStatus.apkFile)
             } else {
                 pendingInstallAfterPermission = true
             }
@@ -80,14 +84,14 @@ fun AppUpdateDialog(
     DisposableEffect(lifecycleOwner, downloadStatus) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val allowed = canInstallPackages()
+                val allowed = currentCanInstall()
                 hasInstallPermission = allowed
                 if (allowed &&
                     pendingInstallAfterPermission &&
                     downloadStatus is AppUpdateDownloadStatus.ReadyToInstall
                 ) {
                     pendingInstallAfterPermission = false
-                    onLaunchInstall(downloadStatus.apkFile)
+                    currentLaunchInstall(downloadStatus.apkFile)
                 }
             }
         }

@@ -396,7 +396,7 @@ fun SkiPlanToolbar(
                         .height(260.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    itemsIndexed(draft.waypoints, key = { _, wp -> wp.id }) { idx, wp ->
+                    itemsIndexed(draft.waypoints, key = { idx, wp -> "${wp.id}_$idx" }) { idx, wp ->
                         Surface(
                             color = Color(0xFFF4F8FC),
                             shape = RoundedCornerShape(10.dp),

@@ -195,6 +195,7 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun importGpxIntoDraft(context: Context, uri: Uri, onLoaded: (String) -> Unit) {
+        val expectedResortId = _skiPlanDraft.value.resortId
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -206,11 +207,17 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
                     (parsed.title ?: name) to parsed.waypoints
                 }.getOrNull()
             }
+            if (!_skiPlanDraft.value.isOpen || _skiPlanDraft.value.resortId != expectedResortId) {
+                return@launch
+            }
             if (result != null) {
                 val (importedTitle, wps) = result
                 val draftResortId = _skiPlanDraft.value.resortId
                 val inBounds = withContext(Dispatchers.IO) {
                     isWaypointsWithinResort(draftResortId, wps)
+                }
+                if (!_skiPlanDraft.value.isOpen || _skiPlanDraft.value.resortId != expectedResortId) {
+                    return@launch
                 }
                 if (!inBounds) {
                     _toastEvent.value = RoutesToastEvent.OutOfResortBounds

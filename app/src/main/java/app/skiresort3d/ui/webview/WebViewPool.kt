@@ -405,12 +405,11 @@ class WebViewPool(
     fun clearSkiPlan() {
         latestSkiPlanJson = null
         val wv = resortSlot?.webView ?: return
-        wv.post {
-            wv.evaluateJavascript(
-                "try { window.SkiResortBridge && window.SkiResortBridge.clearSkiPlan(); } catch (e) {}",
-                null,
-            )
-        }
+        evalBridgeRetry(
+            wv,
+            "plan",
+            "if(b.clearSkiPlan){b.clearSkiPlan();return true;}return false;",
+        )
     }
 
     fun setWatchActive(active: Boolean) {
@@ -609,8 +608,8 @@ class WebViewPool(
                         }
                     },
                     onSaveReliveProject = { projectJson ->
-                        ioScope.launch {
-                            runCatching {
+                        runCatching {
+                            runBlocking(Dispatchers.IO) {
                                 val obj = JSONObject(projectJson)
                                 val now = System.currentTimeMillis()
                                 val id = obj.optString("id").ifBlank { "relive-$now" }
@@ -625,9 +624,9 @@ class WebViewPool(
                                     updatedAtMs = now,
                                 )
                                 reliveProjectDao.upsert(entity)
-                            }.onFailure { err ->
-                                Log.w(TAG, "Failed to save relive project: ${err.message}")
                             }
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed to save relive project: ${err.message}")
                         }
                     },
                     onLoadReliveProjects = {
@@ -642,8 +641,12 @@ class WebViewPool(
                         }.getOrDefault("[]")
                     },
                     onDeleteReliveProject = { id ->
-                        ioScope.launch {
-                            runCatching { reliveProjectDao.deleteById(id) }
+                        runCatching {
+                            runBlocking(Dispatchers.IO) {
+                                reliveProjectDao.deleteById(id)
+                            }
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed to delete relive project: ${err.message}")
                         }
                     },
                     onReliveExportStart = { metaJson ->

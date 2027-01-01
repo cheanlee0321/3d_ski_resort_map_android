@@ -792,25 +792,26 @@ private fun SquadTabContent(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 border = BorderStroke(1.dp, AlpineBorder),
             ) {
+                val isSharingThisTeam = uiState.sharingState.isSharing && uiState.sharingState.teamId == team.id
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Icon(
                             Icons.Rounded.LocationOn,
                             contentDescription = null,
-                            tint = if (uiState.sharingState.isSharing) OfflineGreen else AlpineMuted,
+                            tint = if (isSharingThisTeam) OfflineGreen else AlpineMuted,
                         )
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(strings.teamLiveSharingTitle, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = AlpineInk)
                             Text(
-                                text = if (uiState.sharingState.isSharing) "ON · ${uiState.sharingState.intervalSec}s" else "OFF",
+                                text = if (isSharingThisTeam) "ON · ${uiState.sharingState.intervalSec}s" else "OFF",
                                 fontSize = 11.sp,
-                                color = if (uiState.sharingState.isSharing) OfflineGreen else AlpineMuted,
+                                color = if (isSharingThisTeam) OfflineGreen else AlpineMuted,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
                         Switch(
-                            checked = uiState.sharingState.isSharing,
+                            checked = isSharingThisTeam,
                             onCheckedChange = { onToggleSharing(it, intervalSec, autoStopMin) },
                         )
                     }
@@ -902,7 +903,9 @@ private fun SquadTabContent(
 
     if (showQrDialog) {
         val inviteLink = remember(team.inviteCode) { TeamRules.buildInviteLink(team.inviteCode) }
-        val qrBitmap = remember(inviteLink) { TeamQrHelper.generateQrBitmap(inviteLink, 512) }
+        val qrBitmap = remember(inviteLink) {
+            runCatching { TeamQrHelper.generateQrBitmap(inviteLink, 512) }.getOrNull()
+        }
         AlertDialog(
             onDismissRequest = { showQrDialog = false },
             title = { Text(strings.teamQrDialogTitle, fontWeight = FontWeight.Bold) },
@@ -912,16 +915,18 @@ private fun SquadTabContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Surface(
-                        color = Color.White,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, AlpineBorder),
-                    ) {
-                        Image(
-                            bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = strings.teamQrDialogTitle,
-                            modifier = Modifier.size(220.dp).padding(10.dp),
-                        )
+                    if (qrBitmap != null) {
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, AlpineBorder),
+                        ) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = strings.teamQrDialogTitle,
+                                modifier = Modifier.size(220.dp).padding(10.dp),
+                            )
+                        }
                     }
                     Text(
                         text = team.inviteCode,
@@ -1445,7 +1450,12 @@ private fun GroupRidesTabContent(
             onDismissRequest = { replayPickerSession = null },
             title = { Text(strings.teamReplaySelectMembersTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,

@@ -120,7 +120,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val validIds = catalogFlow.value?.resorts?.map { it.id }?.toSet().orEmpty()
             if (validIds.isNotEmpty() && packDownloadManager.pruneOrphanedPacks(validIds) > 0) {
-                catalogFlow.value = runCatching { packRepository.loadCatalog(forceRefresh = true) }.getOrNull()
+                runCatching { packRepository.loadCatalog(forceRefresh = true) }.onSuccess {
+                    catalogFlow.value = it
+                }
                 refreshDownloadedPackIds()
             }
             packDownloadManager.fetchManifest(forceRefresh = true).onSuccess { manifest ->
@@ -258,22 +260,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 packDownloadStatusesFlow.update { it + (resortId to status) }
             }
             if (result.isSuccess) {
-                catalogFlow.value = runCatching { packRepository.loadCatalog(forceRefresh = true) }.getOrNull()
-                refreshDownloadedPackIds()
-                val manifest = packDownloadManager.getCachedManifest()
-                manifest?.let {
-                    packSizesBytesFlow.value = it.packs.mapValues { entry -> entry.value.sizeBytes }
+                withContext(Dispatchers.IO) {
+                    runCatching { packRepository.loadCatalog(forceRefresh = true) }.onSuccess {
+                        catalogFlow.value = it
+                    }
+                    refreshDownloadedPackIds()
+                    val manifest = packDownloadManager.getCachedManifest()
+                    manifest?.let {
+                        packSizesBytesFlow.value = it.packs.mapValues { entry -> entry.value.sizeBytes }
+                    }
+                    refreshUpdatablePackIds(manifest)
                 }
-                refreshUpdatablePackIds(manifest)
                 onSuccess?.invoke()
             }
         }
     }
 
     fun deleteDownloadedPack(resortId: String, onDeleted: (() -> Unit)? = null) {
+        val currentStatus = packDownloadStatusesFlow.value[resortId]
+        if (currentStatus is PackDownloadStatus.Downloading || currentStatus is PackDownloadStatus.Extracting) {
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             if (packDownloadManager.deleteDownloadedPack(resortId)) {
-                catalogFlow.value = runCatching { packRepository.loadCatalog(forceRefresh = true) }.getOrNull()
+                runCatching { packRepository.loadCatalog(forceRefresh = true) }.onSuccess {
+                    catalogFlow.value = it
+                }
+                packDownloadStatusesFlow.update { it - resortId }
                 refreshDownloadedPackIds()
                 refreshUpdatablePackIds()
                 if (onDeleted != null) {
@@ -354,6 +367,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var appUpdateDownloadSeq: Long = 0L
+
     fun startAppUpdateDownload() {
         val state = _appUpdateState.value
         val remote = state.availableUpdate ?: return
@@ -362,14 +377,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             return
         }
+        val mySeq = ++appUpdateDownloadSeq
         appUpdateDownloadJob = viewModelScope.launch {
             appUpdateManager.downloadApk(remote) { status ->
-                _appUpdateState.update { it.copy(downloadStatus = status) }
+                if (appUpdateDownloadSeq == mySeq) {
+                    _appUpdateState.update { it.copy(downloadStatus = status) }
+                }
             }
         }
     }
 
     fun cancelAppUpdateDownload() {
+        appUpdateDownloadSeq++
         appUpdateDownloadJob?.cancel()
         appUpdateDownloadJob = null
         _appUpdateState.update { it.copy(downloadStatus = AppUpdateDownloadStatus.Idle) }

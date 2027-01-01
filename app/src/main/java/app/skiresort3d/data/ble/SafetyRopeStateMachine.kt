@@ -127,8 +127,11 @@ class SafetyRopeStateMachine(
 
         val existing = peers[packet.memberSlot]
         val prevSeq = lastSeqBySlot[packet.memberSlot]
-        if (existing != null && prevSeq != null && prevSeq == packet.seq && (nowMs - existing.lastSeenMs) < 10_000L) {
-            return emptyList()
+        if (existing != null && prevSeq != null && (nowMs - existing.lastSeenMs) < 10_000L) {
+            val delta = (packet.seq - prevSeq) and 0xFF
+            if (delta == 0 || delta >= 128) {
+                return emptyList()
+            }
         }
         lastSeqBySlot[packet.memberSlot] = packet.seq
 

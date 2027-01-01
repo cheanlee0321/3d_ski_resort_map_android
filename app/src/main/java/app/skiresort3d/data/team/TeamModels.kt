@@ -149,7 +149,12 @@ object TeamRules {
             .find(trimmed)
             ?.groupValues
             ?.getOrNull(1)
-        val candidate = (fromLink ?: trimmed)
+        val afterJoin = if (trimmed.contains("join/", ignoreCase = true)) {
+            trimmed.substringAfter("join/", "")
+        } else {
+            trimmed
+        }
+        val candidate = (fromLink ?: afterJoin)
             .uppercase()
             .filter { it.isLetterOrDigit() }
         return if (candidate.length >= 6) candidate.take(6) else candidate

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
@@ -422,29 +423,31 @@ class FirebaseTeamBackend(
         if (team.captainUid != user.uid) return TeamOpResult.Error("Only the captain can disband")
         return try {
             clearMyLiveLocation()
-            runCatching {
-                rtdb.getReference("teams/${team.id}/locations").removeValue().await()
+            runCatchingCancellable {
+                withTimeoutOrNull(2_500L) {
+                    rtdb.getReference("teams/${team.id}/locations").removeValue().await()
+                }
             }
             // Best-effort cleanup of subcollections while isCaptain(teamId) still evaluates true
-            runCatching {
+            runCatchingCancellable {
                 val routesSnap = firestore.collection("teams").document(team.id)
                     .collection("routes").get().await()
                 for (doc in routesSnap.documents) {
-                    runCatching { doc.reference.delete().await() }
+                    runCatchingCancellable { doc.reference.delete().await() }
                 }
             }
-            runCatching {
+            runCatchingCancellable {
                 val sessionsSnap = firestore.collection("teams").document(team.id)
                     .collection("sessions").get().await()
                 for (doc in sessionsSnap.documents) {
-                    runCatching { doc.reference.delete().await() }
+                    runCatchingCancellable { doc.reference.delete().await() }
                 }
             }
-            runCatching {
-                File(appContext.filesDir, "team_sessions/${team.id}").deleteRecursively()
+            runCatchingCancellable {
+                sessionTeamCacheDir(team.id)?.deleteRecursively()
             }
             if (team.inviteCode.isNotBlank()) {
-                runCatching {
+                runCatchingCancellable {
                     firestore.collection("inviteCodes").document(team.inviteCode).delete().await()
                 }
             }
@@ -511,8 +514,10 @@ class FirebaseTeamBackend(
                 null
             }.await()
             if (err != null) return TeamOpResult.Error(err)
-            runCatching {
-                rtdb.getReference("teams/${team.id}/locations/$targetUid").removeValue().await()
+            runCatchingCancellable {
+                withTimeoutOrNull(2_500L) {
+                    rtdb.getReference("teams/${team.id}/locations/$targetUid").removeValue().await()
+                }
             }
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
@@ -538,19 +543,21 @@ class FirebaseTeamBackend(
                 ref.onDisconnect().removeValue()
                 onDisconnectPath = path
             }
-            ref.setValue(
-                mapOf(
-                    "uid" to location.uid,
-                    "displayName" to location.displayName,
-                    "colorHex" to location.colorHex,
-                    "lat" to location.lat,
-                    "lon" to location.lon,
-                    "ele" to location.ele,
-                    "headingDeg" to location.headingDeg,
-                    "speedMps" to location.speedMps,
-                    "updatedAtMs" to location.updatedAtMs,
-                ),
-            ).await()
+            withTimeoutOrNull(4_000L) {
+                ref.setValue(
+                    mapOf(
+                        "uid" to location.uid,
+                        "displayName" to location.displayName,
+                        "colorHex" to location.colorHex,
+                        "lat" to location.lat,
+                        "lon" to location.lon,
+                        "ele" to location.ele,
+                        "headingDeg" to location.headingDeg,
+                        "speedMps" to location.speedMps,
+                        "updatedAtMs" to location.updatedAtMs,
+                    ),
+                ).await()
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
@@ -563,9 +570,9 @@ class FirebaseTeamBackend(
         val uid = _currentUser.value?.uid ?: return
         val path = "teams/$teamId/locations/$uid"
         val ref = rtdb.getReference(path)
-        runCatching { ref.onDisconnect().cancel().await() }
+        runCatchingCancellable { withTimeoutOrNull(2_000L) { ref.onDisconnect().cancel().await() } }
         if (onDisconnectPath == path) onDisconnectPath = null
-        runCatching { ref.removeValue().await() }
+        runCatchingCancellable { withTimeoutOrNull(2_000L) { ref.removeValue().await() } }
     }
 
     override suspend fun publishTeamRoute(
@@ -757,7 +764,7 @@ class FirebaseTeamBackend(
             // Upload own 1s GPX to Firebase Storage if consented (best-effort so Spark plans without Blaze still merge)
             if (sess.consentedUids.contains(user.uid) && !myLocalTrackPoints.isNullOrEmpty()) {
                 val gpx = TeamTrackMerger.exportSingleTrackGpx(sess.title, user.displayName, myLocalTrackPoints)
-                runCatching {
+                runCatchingCancellable {
                     storage.reference
                         .child("teams/${team.id}/sessions/${sess.id}/${user.uid}.gpx")
                         .putBytes(gpx.toByteArray(Charsets.UTF_8))
@@ -770,7 +777,7 @@ class FirebaseTeamBackend(
                 if (member.uid == user.uid && !myLocalTrackPoints.isNullOrEmpty()) {
                     hiMap[member.uid] = myLocalTrackPoints
                 } else {
-                    runCatching {
+                    runCatchingCancellable {
                         val bytes = storage.reference
                             .child("teams/${team.id}/sessions/${sess.id}/${member.uid}.gpx")
                             .getBytes(15L * 1024 * 1024)
@@ -811,13 +818,13 @@ class FirebaseTeamBackend(
                 mergedGpx = inlineGpx,
                 multiReplayJson = inlineReplay,
             )
-            runCatching {
+            runCatchingCancellable {
                 storage.reference
                     .child("teams/${team.id}/sessions/${sess.id}/merged.gpx")
                     .putBytes(merged.mergedGpx.toByteArray(Charsets.UTF_8))
                     .await()
             }
-            runCatching {
+            runCatchingCancellable {
                 storage.reference
                     .child("teams/${team.id}/sessions/${sess.id}/multi_replay.json")
                     .putBytes(merged.multiReplayJson.toByteArray(Charsets.UTF_8))
@@ -848,16 +855,16 @@ class FirebaseTeamBackend(
                 .collection("sessions").document(sessionId)
                 .delete()
                 .await()
-            runCatching {
+            runCatchingCancellable {
                 storage.reference.child("teams/${team.id}/sessions/$sessionId/merged.gpx").delete().await()
             }
-            runCatching {
+            runCatchingCancellable {
                 storage.reference.child("teams/${team.id}/sessions/$sessionId/multi_replay.json").delete().await()
             }
-            runCatching {
+            runCatchingCancellable {
                 storage.reference.child("teams/${team.id}/sessions/$sessionId/${user.uid}.gpx").delete().await()
             }
-            sessionCacheDir(team.id, sessionId).deleteRecursively()
+            sessionCacheDir(team.id, sessionId)?.deleteRecursively()
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
             throw ce
@@ -866,12 +873,37 @@ class FirebaseTeamBackend(
         }
     }
 
-    private fun sessionCacheDir(teamId: String, sessionId: String): File =
-        File(appContext.filesDir, "team_sessions/$teamId/$sessionId")
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
+    private fun isSafeCacheId(value: String): Boolean =
+        value.isNotEmpty() && value.length <= 128 && value.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+
+    private fun sessionTeamCacheDir(teamId: String): File? {
+        if (!isSafeCacheId(teamId)) return null
+        val root = File(appContext.filesDir, "team_sessions").canonicalFile
+        val target = File(root, teamId).canonicalFile
+        if (target.parentFile != root) return null
+        return target
+    }
+
+    private fun sessionCacheDir(teamId: String, sessionId: String): File? {
+        if (!isSafeCacheId(teamId) || !isSafeCacheId(sessionId)) return null
+        val teamDir = sessionTeamCacheDir(teamId) ?: return null
+        val target = File(teamDir, sessionId).canonicalFile
+        if (target.parentFile != teamDir) return null
+        return target
+    }
 
     private fun writeLocalSessionArtifacts(teamId: String, sessionId: String, mergedGpx: String, multiReplayJson: String) {
         runCatching {
-            val dir = sessionCacheDir(teamId, sessionId).apply { mkdirs() }
+            val dir = sessionCacheDir(teamId, sessionId)?.apply { mkdirs() } ?: return
             if (mergedGpx.isNotBlank()) File(dir, "merged.gpx").writeText(mergedGpx, Charsets.UTF_8)
             if (multiReplayJson.isNotBlank()) File(dir, "multi_replay.json").writeText(multiReplayJson, Charsets.UTF_8)
         }
@@ -879,7 +911,7 @@ class FirebaseTeamBackend(
 
     private fun hydrateSessionFromLocalCache(session: GroupRecordingSession): GroupRecordingSession {
         if (session.mergedGpx.isNotBlank() && session.multiReplayJson.isNotBlank()) return session
-        val dir = sessionCacheDir(session.teamId, session.id)
+        val dir = sessionCacheDir(session.teamId, session.id) ?: return session
         val cachedGpx = if (session.mergedGpx.isBlank()) {
             runCatching { File(dir, "merged.gpx").takeIf { it.isFile }?.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
         } else session.mergedGpx
@@ -891,6 +923,7 @@ class FirebaseTeamBackend(
 
     private fun fetchMissingSessionArtifactsAsync(session: GroupRecordingSession) {
         if (session.mergedGpx.isNotBlank() && session.multiReplayJson.isNotBlank()) return
+        if (!isSafeCacheId(session.teamId) || !isSafeCacheId(session.id)) return
         val key = "${session.teamId}/${session.id}"
         if (!artifactFetchInFlight.add(key)) return
         backendScope.launch {
@@ -898,7 +931,7 @@ class FirebaseTeamBackend(
                 var gpx = session.mergedGpx
                 var replay = session.multiReplayJson
                 if (gpx.isBlank()) {
-                    gpx = runCatching {
+                    gpx = runCatchingCancellable {
                         storage.reference
                             .child("teams/${session.teamId}/sessions/${session.id}/merged.gpx")
                             .getBytes(15L * 1024 * 1024)
@@ -907,7 +940,7 @@ class FirebaseTeamBackend(
                     }.getOrDefault("")
                 }
                 if (replay.isBlank()) {
-                    replay = runCatching {
+                    replay = runCatchingCancellable {
                         storage.reference
                             .child("teams/${session.teamId}/sessions/${session.id}/multi_replay.json")
                             .getBytes(15L * 1024 * 1024)
@@ -1009,13 +1042,17 @@ class FirebaseTeamBackend(
                         val raw = doc.getString("json") ?: return@mapNotNull null
                         @Suppress("UNCHECKED_CAST")
                         val consentedOverride = doc.get("consentedUids") as? List<String>
-                        raw to consentedOverride
+                        Triple(doc.id, raw, consentedOverride)
                     }
                     backendScope.launch {
-                        val all = docs.mapNotNull { (raw, consentedOverride) ->
+                        val all = docs.mapNotNull { (docId, raw, consentedOverride) ->
                             runCatching {
                                 val parsed = json.decodeFromString<GroupRecordingSession>(raw)
-                                parsed.copy(consentedUids = consentedOverride ?: parsed.consentedUids)
+                                parsed.copy(
+                                    id = docId,
+                                    teamId = teamId,
+                                    consentedUids = consentedOverride ?: parsed.consentedUids,
+                                )
                             }.getOrNull()
                         }
                         val currentListened = synchronized(listenerLock) { listenedTeamId }

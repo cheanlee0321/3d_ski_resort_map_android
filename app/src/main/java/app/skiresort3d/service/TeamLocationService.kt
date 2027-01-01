@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class TeamSharingState(
     val isSharing: Boolean = false,
@@ -94,6 +95,8 @@ class TeamLocationService : Service() {
     private val wakeLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var autoStopJob: Job? = null
+    private var publishJob: Job? = null
+    private var watchPublishJob: Job? = null
     private var intervalSec: Int = 5
     private var autoStopMinutes: Int = 0
     private var teamId: String? = null
@@ -118,7 +121,8 @@ class TeamLocationService : Service() {
                     batteryPct = readDeviceBatteryPct(applicationContext),
                     updatedAtMs = nowMs,
                 )
-                serviceScope.launch(Dispatchers.IO) {
+                watchPublishJob?.cancel()
+                watchPublishJob = serviceScope.launch(Dispatchers.IO) {
                     watchRepo.updateLocation(watchLoc)
                 }
             }
@@ -136,10 +140,13 @@ class TeamLocationService : Service() {
                 speedMps = if (loc.hasSpeed()) loc.speed else null,
                 updatedAtMs = nowMs,
             )
-            serviceScope.launch {
+            publishJob?.cancel()
+            publishJob = serviceScope.launch {
                 publishMutex.withLock {
                     if (isStopping || sessionGeneration != gen) return@withLock
-                    TeamLocationBridge.onPublish?.invoke(activeTeamId, memberLoc)
+                    withTimeoutOrNull(4_000L) {
+                        TeamLocationBridge.onPublish?.invoke(activeTeamId, memberLoc)
+                    }
                 }
             }
         }
@@ -277,15 +284,19 @@ class TeamLocationService : Service() {
         val clearedTeamId = teamId
         isStopping = true
         autoStopJob?.cancel()
+        publishJob?.cancel()
+        watchPublishJob?.cancel()
         releaseWakeLock()
         runCatching { fusedClient.removeLocationUpdates(locationCallback) }
         TeamLocationBridge.setState(TeamSharingState(isSharing = false))
         serviceScope.launch {
-            publishMutex.withLock {
-                if (isStopping && sessionGeneration == stopGen) {
-                    clearedOnStop = true
-                    if (!clearedTeamId.isNullOrBlank()) {
-                        runCatching { TeamLocationBridge.onClear?.invoke(clearedTeamId) }
+            withTimeoutOrNull(2_000L) {
+                publishMutex.withLock {
+                    if (isStopping && sessionGeneration == stopGen) {
+                        clearedOnStop = true
+                        if (!clearedTeamId.isNullOrBlank()) {
+                            runCatching { TeamLocationBridge.onClear?.invoke(clearedTeamId) }
+                        }
                     }
                 }
             }

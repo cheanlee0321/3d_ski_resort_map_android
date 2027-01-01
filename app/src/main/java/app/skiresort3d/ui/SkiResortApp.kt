@@ -347,6 +347,14 @@ fun SkiResortApp(
     }
 
     val openResort: (String, String, ReplaySession?) -> Unit = { resortId, from, replay ->
+        if (replay != null) {
+            exploreReplaySession = null
+        }
+        if (skiPlanDraft.isOpen && skiPlanDraft.resortId != resortId) {
+            navigationViewModel.closeSkiPlan()
+            webViewPool.setDrawMode(false)
+            webViewPool.clearSkiPlan()
+        }
         val resort = state.catalog?.resorts?.firstOrNull { it.id == resortId }
         if (resort != null && !resort.packBundled && !viewModel.packRepository.isPackBundled(resortId)) {
             missingPackOpen = PendingResortOpen(resort = resort, from = from, replaySession = replay)
@@ -411,6 +419,7 @@ fun SkiResortApp(
     LaunchedEffect(locationEvent) {
         val evt = locationEvent
         if (evt is NearestLocationUiEvent.AutoOpenResort) {
+            viewModel.consumeLocationEvent()
             val resort = evt.candidate.resort
             val dStr = GeoUtils.formatDistance(evt.candidate.distanceKm, state.settings.unitSystem)
             val name = resort.displayName(localeCode)
@@ -420,7 +429,6 @@ fun SkiResortApp(
             } else {
                 missingPackOpen = PendingResortOpen(resort = resort, from = "portal", replaySession = null)
             }
-            viewModel.consumeLocationEvent()
         }
     }
 
@@ -796,6 +804,7 @@ fun SkiResortApp(
                 onSavePlan = { navigationViewModel.saveCurrentSkiPlan(startNavAfter = false) },
                 onNavigatePlan = {
                     runWithLocationPermission {
+                        teamViewModel.onStopNavigatingTeamRoute()
                         navigationViewModel.saveCurrentSkiPlan(startNavAfter = true)
                     }
                 },
@@ -1068,10 +1077,14 @@ fun SkiResortApp(
             localeCode = localeCode,
             strings = strings,
             activeWatchShareUrl = activeWatchSession?.takeIf { it.isActive }?.let { watchRepo.buildShareUrl(it) },
+            isWatchSosMarked = activeWatchSession?.status == app.skiresort3d.data.safety.WatchSession.STATUS_SOS,
             onMarkWatchSos = activeWatchSession?.takeIf { it.isActive }?.let {
                 {
                     appScope.launch {
-                        watchRepo.markSos()
+                        val res = watchRepo.markSos()
+                        res.onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "Failed to flag Watch SOS")
+                        }
                     }
                 }
             },
@@ -1148,22 +1161,30 @@ fun SkiResortApp(
             },
             onMarkSafeReturned = {
                 watchBusy = true
+                watchError = null
                 appScope.launch {
-                    watchRepo.markSafeReturned()
+                    val res = watchRepo.markSafeReturned()
                     watchBusy = false
-                    if (teamUiState.team == null && TeamLocationBridge.state.value.isSharing) {
-                        TeamLocationService.stop(context)
+                    res.onSuccess {
+                        val sharingState = TeamLocationBridge.state.value
+                        if (sharingState.isSharing && sharingState.teamId.isNullOrBlank()) {
+                            TeamLocationService.stop(context)
+                        }
+                        showWatchSheet = false
+                        snackbarHostState.showSnackbar(strings.watchSafeReturnedToast)
+                    }.onFailure { err ->
+                        watchError = err.message ?: "Failed to mark safe return"
                     }
-                    showWatchSheet = false
-                    snackbarHostState.showSnackbar(strings.watchSafeReturnedToast)
                 }
             },
             onDeleteSession = {
                 watchBusy = true
+                watchError = null
                 appScope.launch {
                     watchRepo.stopAndDeleteSession()
                     watchBusy = false
-                    if (teamUiState.team == null && TeamLocationBridge.state.value.isSharing) {
+                    val sharingState = TeamLocationBridge.state.value
+                    if (sharingState.isSharing && sharingState.teamId.isNullOrBlank()) {
                         TeamLocationService.stop(context)
                     }
                     showWatchSheet = false

@@ -67,6 +67,7 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
     val toastEvent: StateFlow<RecordsToastEvent?> = _toastEvent.asStateFlow()
 
     private var detailLoadJob: Job? = null
+    private var switchTypeJob: Job? = null
 
     init {
         checkUnfinishedTrack()
@@ -148,7 +149,8 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun switchActivityType(trackId: String, newType: String) {
-        viewModelScope.launch {
+        switchTypeJob?.cancel()
+        switchTypeJob = viewModelScope.launch {
             val updated = trackRepo.recomputeAndSaveStats(trackId, activityTypeOverride = newType) ?: return@launch
             if (_selectedDetail.value?.track?.id == trackId) {
                 val pts = trackRepo.getPoints(trackId)

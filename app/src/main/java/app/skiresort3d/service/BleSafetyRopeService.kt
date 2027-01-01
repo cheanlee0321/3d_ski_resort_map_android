@@ -154,6 +154,7 @@ class BleSafetyRopeService : Service() {
     }
 
     private val lastIosGattReadMs = ConcurrentHashMap<String, Long>()
+    private val activeGatts = ConcurrentHashMap.newKeySet<BluetoothGatt>()
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -200,6 +201,7 @@ class BleSafetyRopeService : Service() {
             val gattRef = arrayOfNulls<BluetoothGatt>(1)
             val closeGatt: (BluetoothGatt?) -> Unit = { g ->
                 if (closed.compareAndSet(false, true)) {
+                    if (g != null) activeGatts.remove(g)
                     runCatching { g?.disconnect() }
                     runCatching { g?.close() }
                 }
@@ -208,7 +210,7 @@ class BleSafetyRopeService : Service() {
                 delay(5_000L)
                 closeGatt(gattRef[0])
             }
-            gattRef[0] = device.connectGatt(
+            val gatt = device.connectGatt(
                 this,
                 false,
                 object : BluetoothGattCallback() {
@@ -279,7 +281,13 @@ class BleSafetyRopeService : Service() {
                         closeGatt(gatt)
                     }
                 },
+                BluetoothDevice.TRANSPORT_LE,
             )
+            gattRef[0] = gatt
+            if (gatt != null) {
+                activeGatts.add(gatt)
+                if (closed.get()) closeGatt(gatt)
+            }
             if (gattRef[0] == null) {
                 timeoutJob.cancel()
             }
@@ -695,8 +703,18 @@ class BleSafetyRopeService : Service() {
         BleSafetyRopeBridge.setState(snapshot)
     }
 
+    private fun closeAllActiveGatts() {
+        val snapshot = activeGatts.toList()
+        activeGatts.clear()
+        snapshot.forEach { gatt ->
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+        }
+    }
+
     private fun stopRopeAndSelf() {
         tickJob?.cancel()
+        closeAllActiveGatts()
         stopScanning()
         safeStopAdvertising()
         synchronized(ropeLock) {
@@ -710,6 +728,7 @@ class BleSafetyRopeService : Service() {
 
     override fun onDestroy() {
         tickJob?.cancel()
+        closeAllActiveGatts()
         stopScanning()
         safeStopAdvertising()
         synchronized(ropeLock) {

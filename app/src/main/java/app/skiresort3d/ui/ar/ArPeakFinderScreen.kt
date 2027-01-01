@@ -23,6 +23,10 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -220,7 +224,8 @@ fun ArPeakFinderScreen(
         }.getOrDefault(0.0)
     }
 
-    DisposableEffect(context, magneticDeclinationDeg) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(context, lifecycleOwner, magneticDeclinationDeg) {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val rotSensor = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         if (sm == null || rotSensor == null) {
@@ -265,7 +270,18 @@ fun ArPeakFinderScreen(
                 override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
             }
             sm.registerListener(listener, rotSensor, SensorManager.SENSOR_DELAY_UI)
-            onDispose { sm.unregisterListener(listener) }
+            val lifecycleObserver = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE -> sm.unregisterListener(listener)
+                    Lifecycle.Event.ON_RESUME -> sm.registerListener(listener, rotSensor, SensorManager.SENSOR_DELAY_UI)
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+                sm.unregisterListener(listener)
+            }
         }
     }
 
@@ -749,6 +765,7 @@ private fun displayRotationToDegrees(rotation: Int): Int = when (rotation) {
 
 private class Camera2PreviewHolder {
     val disposed = AtomicBoolean(false)
+    val generation = AtomicLong(0L)
     private val lock = Any()
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -759,15 +776,31 @@ private class Camera2PreviewHolder {
     var sensorHeightMm: Double = 0.0
     var focalLengthMm: Double = 0.0
 
-    fun attachOpened(dev: CameraDevice, sess: CameraCaptureSession, surf: Surface): Boolean {
+    fun beginOpen(): Long = generation.incrementAndGet()
+
+    fun isCurrent(gen: Long): Boolean = !disposed.get() && generation.get() == gen
+
+    fun attachDevice(gen: Long, dev: CameraDevice): Boolean {
         synchronized(lock) {
-            if (disposed.get()) {
-                runCatching { sess.close() }
+            if (!isCurrent(gen)) {
                 runCatching { dev.close() }
+                return false
+            }
+            runCatching { device?.close() }
+            device = dev
+            return true
+        }
+    }
+
+    fun attachSession(gen: Long, dev: CameraDevice, sess: CameraCaptureSession, surf: Surface): Boolean {
+        synchronized(lock) {
+            if (!isCurrent(gen) || device !== dev) {
+                runCatching { sess.close() }
                 runCatching { surf.release() }
                 return false
             }
-            device = dev
+            runCatching { session?.close() }
+            runCatching { surface?.release() }
             session = sess
             surface = surf
             return true
@@ -775,6 +808,7 @@ private class Camera2PreviewHolder {
     }
 
     fun closeCamera() {
+        generation.incrementAndGet()
         synchronized(lock) {
             runCatching { session?.close() }
             runCatching { device?.close() }
@@ -834,14 +868,43 @@ private fun Camera2PreviewSurface(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val holder = remember { Camera2PreviewHolder() }
     val bgThread = remember { HandlerThread("ArPeakCamThread").apply { start() } }
     val bgHandler = remember { Handler(bgThread.looper) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> holder.closeCamera()
+                Lifecycle.Event.ON_RESUME -> {
+                    val tv = textureViewRef
+                    val st = tv?.surfaceTexture
+                    if (tv != null && tv.isAvailable && st != null && tv.width > 0 && tv.height > 0) {
+                        openBackCamera(
+                            ctx = context,
+                            textureView = tv,
+                            surfaceTexture = st,
+                            viewWidth = tv.width,
+                            viewHeight = tv.height,
+                            handler = bgHandler,
+                            holder = holder,
+                            onOpticalFovReady = onOpticalFovReady,
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             holder.dispose()
-            runCatching { bgThread.quitSafely() }
+            bgHandler.post {
+                holder.closeCamera()
+                runCatching { bgThread.quitSafely() }
+            }
         }
     }
 
@@ -849,6 +912,7 @@ private fun Camera2PreviewSurface(
         modifier = modifier,
         factory = { ctx ->
             TextureView(ctx).apply {
+                textureViewRef = this
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(
                         surfaceTexture: SurfaceTexture,
@@ -966,13 +1030,13 @@ private fun openBackCamera(
         )
     }
 
+    val openGen = holder.beginOpen()
     runCatching {
         manager.openCamera(
             backId,
             object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    if (holder.disposed.get()) {
-                        runCatching { camera.close() }
+                    if (!holder.attachDevice(openGen, camera)) {
                         return
                     }
                     var surface: Surface? = null
@@ -989,7 +1053,7 @@ private fun openBackCamera(
                             listOf(createdSurface),
                             object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
-                                    if (!holder.attachOpened(camera, session, createdSurface)) return
+                                    if (!holder.attachSession(openGen, camera, session, createdSurface)) return
                                     runCatching {
                                         session.setRepeatingRequest(req.build(), null, handler)
                                     }.onFailure {
@@ -999,23 +1063,25 @@ private fun openBackCamera(
 
                                 override fun onConfigureFailed(session: CameraCaptureSession) {
                                     runCatching { createdSurface.release() }
-                                    runCatching { camera.close() }
+                                    holder.closeCamera()
                                 }
                             },
                             handler,
                         )
                     }.onFailure {
                         runCatching { surface?.release() }
-                        runCatching { camera.close() }
+                        holder.closeCamera()
                     }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
                     runCatching { camera.close() }
+                    holder.closeCamera()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     runCatching { camera.close() }
+                    holder.closeCamera()
                 }
             },
             handler,
