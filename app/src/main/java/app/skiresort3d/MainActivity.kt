@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import app.skiresort3d.data.db.takePersistableReadPermission
+import app.skiresort3d.data.team.TeamRules
 import app.skiresort3d.ui.LaunchSplashOverlay
 import app.skiresort3d.ui.MainViewModel
 import app.skiresort3d.ui.SkiResortApp
@@ -94,12 +95,15 @@ class MainActivity : ComponentActivity() {
     private fun handleViewIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             intent.data?.let { uri ->
-                if (uri.scheme.equals("skiresort3d", ignoreCase = true) &&
-                    uri.host.equals("join", ignoreCase = true)
-                ) {
-                    val code = uri.lastPathSegment?.trim().orEmpty()
-                    if (code.isNotEmpty()) pendingTeamInviteCode = code
-                } else {
+                val scheme = uri.scheme?.lowercase()
+                if (scheme == "skiresort3d") {
+                    if (uri.host.equals("join", ignoreCase = true)) {
+                        val normalized = TeamRules.normalizeInviteCode(uri.toString())
+                        val code = normalized.takeIf { it.isNotEmpty() }
+                            ?: uri.pathSegments.firstOrNull()?.trim().orEmpty()
+                        if (code.isNotEmpty()) pendingTeamInviteCode = code
+                    }
+                } else if (scheme == "content" || scheme == "file") {
                     pendingImportUri = uri
                 }
             }

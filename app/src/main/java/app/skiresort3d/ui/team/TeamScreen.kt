@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -68,11 +69,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -317,8 +321,13 @@ fun TeamScreen(
                 if (savedRoutes.isEmpty()) {
                     Text(strings.emptyRoutesBody, fontSize = 13.sp, color = AlpineMuted)
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        savedRoutes.take(8).forEach { r ->
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        savedRoutes.forEach { r ->
                             Surface(
                                 color = AlpineIce,
                                 shape = RoundedCornerShape(10.dp),
@@ -640,6 +649,7 @@ private fun NoTeamContent(
                     )
                     OutlinedButton(
                         onClick = { onJoinTeam(inviteCode) },
+                        enabled = inviteCode.isNotBlank(),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -678,13 +688,34 @@ private fun SquadTabContent(
     onRopeToast: (String) -> Unit,
 ) {
     val team = uiState.team ?: return
-    var intervalSec by remember {
+    var intervalSec by remember(team.id) {
         mutableIntStateOf(if (uiState.sharingState.isSharing) uiState.sharingState.intervalSec else 5)
     }
-    var autoStopMin by remember {
+    var autoStopMin by remember(team.id) {
         mutableIntStateOf(if (uiState.sharingState.isSharing) uiState.sharingState.autoStopMinutes else 120)
     }
+    LaunchedEffect(
+        uiState.sharingState.isSharing,
+        uiState.sharingState.intervalSec,
+        uiState.sharingState.autoStopMinutes,
+    ) {
+        if (uiState.sharingState.isSharing) {
+            intervalSec = uiState.sharingState.intervalSec
+            autoStopMin = uiState.sharingState.autoStopMinutes
+        }
+    }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     var showQrDialog by remember { mutableStateOf(false) }
+    var confirmLeave by remember(team.id) { mutableStateOf(false) }
+    var confirmDisband by remember(team.id) { mutableStateOf(false) }
+    var confirmTransferMember by remember(team.id) { mutableStateOf<TeamMember?>(null) }
+    var confirmKickMember by remember(team.id) { mutableStateOf<Pair<TeamMember, Boolean>?>(null) }
     val locByUid = remember(uiState.liveLocations) { uiState.liveLocations.associateBy { it.uid } }
 
     LazyColumn(
@@ -792,7 +823,12 @@ private fun SquadTabContent(
                             listOf(3, 5, 10).forEach { sec ->
                                 FilterChip(
                                     selected = intervalSec == sec,
-                                    onClick = { intervalSec = sec },
+                                    onClick = {
+                                        intervalSec = sec
+                                        if (uiState.sharingState.isSharing) {
+                                            onToggleSharing(true, sec, autoStopMin)
+                                        }
+                                    },
                                     label = { Text("${sec}s", fontSize = 11.sp) },
                                 )
                             }
@@ -805,7 +841,12 @@ private fun SquadTabContent(
                             listOf(0 to "∞", 60 to "1h", 120 to "2h", 240 to "4h").forEach { (mins, lbl) ->
                                 FilterChip(
                                     selected = autoStopMin == mins,
-                                    onClick = { autoStopMin = mins },
+                                    onClick = {
+                                        autoStopMin = mins
+                                        if (uiState.sharingState.isSharing) {
+                                            onToggleSharing(true, intervalSec, mins)
+                                        }
+                                    },
                                     label = { Text(lbl, fontSize = 11.sp) },
                                 )
                             }
@@ -821,12 +862,13 @@ private fun SquadTabContent(
                 member = member,
                 liveLoc = locByUid[member.uid],
                 userLocation = userLocation,
+                nowMs = nowMs,
                 isSelf = member.uid == uiState.user?.uid,
                 viewerIsCaptain = uiState.isCaptain,
                 unitSystem = unitSystem,
                 strings = strings,
-                onTransferCaptain = { onTransferCaptain(member.uid) },
-                onKick = { blacklist -> onKickMember(member.uid, blacklist) },
+                onTransferCaptain = { confirmTransferMember = member },
+                onKick = { blacklist -> confirmKickMember = member to blacklist },
             )
         }
 
@@ -834,7 +876,7 @@ private fun SquadTabContent(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
                 OutlinedButton(
-                    onClick = onLeaveTeam,
+                    onClick = { confirmLeave = true },
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
@@ -844,7 +886,7 @@ private fun SquadTabContent(
                 }
                 if (uiState.isCaptain) {
                     Button(
-                        onClick = onDisbandTeam,
+                        onClick = { confirmDisband = true },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f),
@@ -913,6 +955,130 @@ private fun SquadTabContent(
             },
         )
     }
+
+    if (confirmLeave) {
+        AlertDialog(
+            onDismissRequest = { confirmLeave = false },
+            title = { Text(strings.teamLeaveBtn, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Leave \"${team.name}\"?",
+                    fontSize = 13.sp,
+                    color = AlpineMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmLeave = false
+                        onLeaveTeam()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                ) {
+                    Text(strings.teamLeaveBtn, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLeave = false }) {
+                    Text(strings.cancelBtn)
+                }
+            },
+        )
+    }
+
+    if (confirmDisband) {
+        AlertDialog(
+            onDismissRequest = { confirmDisband = false },
+            title = { Text(strings.teamDisbandBtn, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Disband \"${team.name}\"? This will remove the team, invite code, and shared routes/sessions for all members.",
+                    fontSize = 13.sp,
+                    color = AlpineMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDisband = false
+                        onDisbandTeam()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                ) {
+                    Text(strings.teamDisbandBtn, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisband = false }) {
+                    Text(strings.cancelBtn)
+                }
+            },
+        )
+    }
+
+    confirmTransferMember?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmTransferMember = null },
+            title = { Text("Transfer Captain", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Transfer captaincy of \"${team.name}\" to ${target.displayName}?",
+                    fontSize = 13.sp,
+                    color = AlpineMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmTransferMember = null
+                        onTransferCaptain(target.uid)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AlpineBlue),
+                ) {
+                    Text("Transfer", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmTransferMember = null }) {
+                    Text(strings.cancelBtn)
+                }
+            },
+        )
+    }
+
+    confirmKickMember?.let { (target, blacklist) ->
+        AlertDialog(
+            onDismissRequest = { confirmKickMember = null },
+            title = { Text(if (blacklist) "Remove & Block" else "Remove Member", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = if (blacklist) {
+                        "Remove ${target.displayName} and block them from rejoining \"${team.name}\"?"
+                    } else {
+                        "Remove ${target.displayName} from \"${team.name}\"?"
+                    },
+                    fontSize = 13.sp,
+                    color = AlpineMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmKickMember = null
+                        onKickMember(target.uid, blacklist)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                ) {
+                    Text(if (blacklist) "Block" else "Remove", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmKickMember = null }) {
+                    Text(strings.cancelBtn)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -920,6 +1086,7 @@ private fun MemberRowCard(
     member: TeamMember,
     liveLoc: LiveMemberLocation?,
     userLocation: UserLocation?,
+    nowMs: Long,
     isSelf: Boolean,
     viewerIsCaptain: Boolean,
     unitSystem: UnitSystem,
@@ -930,7 +1097,7 @@ private fun MemberRowCard(
     val dotColor = remember(member.colorHex) {
         runCatching { Color(android.graphics.Color.parseColor(member.colorHex)) }.getOrDefault(AlpineBlue)
     }
-    val ageMs = liveLoc?.let { (System.currentTimeMillis() - it.updatedAtMs).coerceAtLeast(0L) }
+    val ageMs = liveLoc?.takeIf { it.updatedAtMs > 0L }?.let { (nowMs - it.updatedAtMs).coerceAtLeast(0L) }
     val staleText = when {
         ageMs == null -> "Offline"
         ageMs < 90_000L -> "Live"
@@ -1213,7 +1380,7 @@ private fun GroupRidesTabContent(
                             Surface(color = AlpineIce, shape = RoundedCornerShape(6.dp)) {
                                 Text(ms.sourceLabel, fontSize = 9.sp, color = AlpineMuted, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
                             }
-                            if (ms.gpxContent.isNotBlank()) {
+                            if (ms.gpxContent.isNotBlank() || sess.mergedGpx.isNotBlank()) {
                                 IconButton(
                                     onClick = { onShareMemberGpx(sess, ms) },
                                     modifier = Modifier.size(28.dp),
@@ -1228,8 +1395,16 @@ private fun GroupRidesTabContent(
                             }
                         }
                     }
+                    if (sess.memberSummaries.isEmpty()) {
+                        Text(
+                            text = "No GPS points recorded",
+                            fontSize = 12.sp,
+                            color = AlpineMuted,
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
+                            enabled = sess.memberSummaries.isNotEmpty(),
                             onClick = {
                                 if (sess.memberSummaries.size > 1) {
                                     selectedReplayUids = sess.memberSummaries.map { it.uid }.toSet()
@@ -1248,6 +1423,7 @@ private fun GroupRidesTabContent(
                             Text(strings.teamMultiReplayBtn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
+                            enabled = sess.memberSummaries.isNotEmpty() && sess.mergedGpx.isNotBlank(),
                             onClick = { onShareMergedGpx(sess) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(10.dp),

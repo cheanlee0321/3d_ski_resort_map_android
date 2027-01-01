@@ -158,6 +158,11 @@ object TeamRules {
     fun pickMemberColor(index: Int): String =
         MEMBER_COLORS[Math.floorMod(index, MEMBER_COLORS.size)]
 
+    fun pickAvailableMemberColor(existingMembers: List<TeamMember>): String {
+        val counts = existingMembers.groupingBy { it.colorHex.lowercase() }.eachCount()
+        return MEMBER_COLORS.minByOrNull { counts[it.lowercase()] ?: 0 } ?: MEMBER_COLORS.first()
+    }
+
     fun validateJoin(team: TeamInfo, uid: String): JoinValidationResult {
         if (team.members.any { it.uid == uid }) return JoinValidationResult.AlreadyMember
         if (team.bannedUids.contains(uid)) return JoinValidationResult.Banned

@@ -125,14 +125,14 @@ class SafetyRopeStateMachine(
         if (packet.teamHash != teamHash) return emptyList()
         if (packet.memberSlot == mySlot) return emptyList()
 
+        val existing = peers[packet.memberSlot]
         val prevSeq = lastSeqBySlot[packet.memberSlot]
-        if (prevSeq != null && prevSeq == packet.seq) {
+        if (existing != null && prevSeq != null && prevSeq == packet.seq && (nowMs - existing.lastSeenMs) < 10_000L) {
             return emptyList()
         }
         lastSeqBySlot[packet.memberSlot] = packet.seq
 
         val events = mutableListOf<RopeAlertEvent>()
-        val existing = peers[packet.memberSlot]
         val memberName = roster[packet.memberSlot]?.name ?: existing?.name ?: "Member #${packet.memberSlot}"
         val hops = (SafetyRopePacket.MAX_TTL - packet.ttl).coerceAtLeast(0)
         val band = bandForRssi(rssi)

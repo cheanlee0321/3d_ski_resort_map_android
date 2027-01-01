@@ -312,4 +312,45 @@ class LocalDemoTeamBackendRegressionTest {
         val bufferAfter = proxyField.get(backend) as Map<*, *>
         assertTrue(bufferAfter.isEmpty())
     }
+
+    @Test
+    fun captainGuardsAndDoubleSessionStartAndBufferClearOnMerge() = runTest {
+        backend.signIn("Cap")
+        backend.joinTeam("DEMO26")
+        val routeId = backend.teamRoutes.value.first().id
+
+        // Transfer captaincy to self must fail
+        assertTrue(backend.transferCaptain("local_me") is TeamOpResult.Error)
+
+        // Start session and reject a second overlapping start
+        val sess = (backend.startGroupSession("Run 1", "ski", "niseko-united") as TeamOpResult.Success).value
+        assertTrue(backend.startGroupSession("Run 2", "ski", "niseko-united") is TeamOpResult.Error)
+
+        // Buffer proxy point, transfer captaincy away while active -> former starter cannot stop/merge
+        backend.bufferCaptainProxyPoint("demo_kenji", RawTrackPoint(sess.startedAtMs + 1000L, 42.86, 140.69, 900.0))
+        val proxyField = LocalDemoTeamBackend::class.java.getDeclaredField("proxyBuffer").apply { isAccessible = true }
+        assertTrue((proxyField.get(backend) as Map<*, *>).isNotEmpty())
+        assertTrue(backend.transferCaptain("demo_kenji") is TeamOpResult.Success)
+        assertTrue(backend.stopAndMergeGroupSession(null) is TeamOpResult.Error)
+
+        // Non-captain cannot invoke other captain-only ops either
+        assertTrue(backend.startGroupSession("Blocked", "ski", "niseko-united") is TeamOpResult.Error)
+        assertTrue(backend.setActiveTeamRoute(null) is TeamOpResult.Error)
+        assertTrue(backend.deleteTeamRoute(routeId) is TeamOpResult.Error)
+    }
+
+    @Test
+    fun mergeClearsProxyBufferAndRejectsDeleteAfterCaptainTransfer() = runTest {
+        backend.signIn("Cap")
+        backend.joinTeam("DEMO26")
+        val sess = (backend.startGroupSession("Run 1", "ski", "niseko-united") as TeamOpResult.Success).value
+        backend.bufferCaptainProxyPoint("demo_kenji", RawTrackPoint(sess.startedAtMs + 1000L, 42.86, 140.69, 900.0))
+        val proxyField = LocalDemoTeamBackend::class.java.getDeclaredField("proxyBuffer").apply { isAccessible = true }
+        assertTrue((proxyField.get(backend) as Map<*, *>).isNotEmpty())
+        val completed = (backend.stopAndMergeGroupSession(null) as TeamOpResult.Success).value
+        assertTrue((proxyField.get(backend) as Map<*, *>).isEmpty())
+
+        assertTrue(backend.transferCaptain("demo_kenji") is TeamOpResult.Success)
+        assertTrue(backend.deleteCompletedSession(completed.id) is TeamOpResult.Error)
+    }
 }

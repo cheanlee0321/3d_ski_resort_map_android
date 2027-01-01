@@ -15,6 +15,7 @@ import app.skiresort3d.data.repository.TrackRepository
 import app.skiresort3d.data.team.GroupRecordingSession
 import app.skiresort3d.data.team.GoogleSignInHelper
 import app.skiresort3d.data.team.GoogleSignInResult
+import app.skiresort3d.data.team.LeaveValidationResult
 import app.skiresort3d.data.team.LiveMemberLocation
 import app.skiresort3d.data.team.MemberTrackSummary
 import app.skiresort3d.data.team.RawTrackPoint
@@ -25,6 +26,7 @@ import app.skiresort3d.data.team.TeamInfo
 import app.skiresort3d.data.team.TeamOpResult
 import app.skiresort3d.data.team.TeamRules
 import app.skiresort3d.data.team.TeamSharedRoute
+import app.skiresort3d.data.team.TeamTrackMerger
 import app.skiresort3d.data.team.TeamUser
 import app.skiresort3d.data.geo.DemElevationSampler
 import app.skiresort3d.service.BleSafetyRopeBridge
@@ -85,6 +87,7 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     private val trackedRouteVersions = mutableMapOf<String, Int>()
     private var currentlyNavigatedTeamRouteId: String? = null
     private var currentlyNavigatedVersion: Int = 0
+    private var pendingInviteCodeAfterSignIn: String? = null
 
     val uiState: StateFlow<TeamUiState> = combine(
         combine(backend.currentUser, backend.joinedTeams, backend.currentTeam) { user, joined, team ->
@@ -136,7 +139,10 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         // Merge offline BLE peer coordinates whenever Firebase has no fresher fix
         for (bl in ropeState.bleLocations) {
             if (!bl.lat.isFinite() || !bl.lon.isFinite()) continue
-            merged[bl.uid] = bl
+            val existing = merged[bl.uid]
+            if (existing == null || bl.updatedAtMs > existing.updatedAtMs) {
+                merged[bl.uid] = bl
+            }
         }
         val arr = JSONArray()
         for (l in merged.values) {
@@ -161,6 +167,20 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         TeamLocationBridge.onClear = bridgeOnClear
         TeamLocationBridge.identityProvider = bridgeIdentityProvider
 
+        // Stop live sharing if the active team changes externally (e.g., kicked, disbanded, or fallback)
+        viewModelScope.launch {
+            backend.currentTeam.collect { team ->
+                val sharing = TeamLocationBridge.state.value
+                val activeSharingTeamId = sharing.teamId ?: TeamLocationBridge.pendingTeamId
+                if ((sharing.isSharing || TeamLocationBridge.startPending) &&
+                    !activeSharingTeamId.isNullOrBlank() &&
+                    team?.id != activeSharingTeamId
+                ) {
+                    stopActiveSharingAndNav(appContext)
+                }
+            }
+        }
+
         // Watch for captain updates to the team route currently being navigated (non-disruptive prompt, Spec §7)
         viewModelScope.launch {
             backend.teamRoutes.collect { routes ->
@@ -184,7 +204,18 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signIn(displayName: String? = null, idToken: String? = null) = runBusy {
         when (val res = backend.signIn(displayName, idToken)) {
-            is TeamOpResult.Success -> _toastMessage.value = "Signed in as ${res.value.displayName}"
+            is TeamOpResult.Success -> {
+                val pendingCode = pendingInviteCodeAfterSignIn
+                pendingInviteCodeAfterSignIn = null
+                if (!pendingCode.isNullOrBlank()) {
+                    when (val joinRes = backend.joinTeam(pendingCode)) {
+                        is TeamOpResult.Success -> _toastMessage.value = "Joined ${joinRes.value.name}"
+                        is TeamOpResult.Error -> _toastMessage.value = joinRes.message
+                    }
+                } else {
+                    _toastMessage.value = "Signed in as ${res.value.displayName}"
+                }
+            }
             is TeamOpResult.Error -> _toastMessage.value = res.message
         }
     }
@@ -193,7 +224,18 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         when (val gRes = GoogleSignInHelper.signIn(activityContext)) {
             is GoogleSignInResult.Success -> {
                 when (val res = backend.signIn(gRes.displayName, gRes.idToken)) {
-                    is TeamOpResult.Success -> _toastMessage.value = "Signed in as ${res.value.displayName}"
+                    is TeamOpResult.Success -> {
+                        val pendingCode = pendingInviteCodeAfterSignIn
+                        pendingInviteCodeAfterSignIn = null
+                        if (!pendingCode.isNullOrBlank()) {
+                            when (val joinRes = backend.joinTeam(pendingCode)) {
+                                is TeamOpResult.Success -> _toastMessage.value = "Joined ${joinRes.value.name}"
+                                is TeamOpResult.Error -> _toastMessage.value = joinRes.message
+                            }
+                        } else {
+                            _toastMessage.value = "Signed in as ${res.value.displayName}"
+                        }
+                    }
                     is TeamOpResult.Error -> _toastMessage.value = res.message
                 }
             }
@@ -205,12 +247,13 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     private fun stopActiveSharingAndNav(context: Context = appContext) {
         onStopNavigatingTeamRoute()
         val sharing = TeamLocationBridge.state.value
-        if (sharing.isSharing && !sharing.teamId.isNullOrBlank()) {
+        if (sharing.isSharing || TeamLocationBridge.startPending) {
             TeamLocationService.stop(context)
         }
     }
 
     fun signOut(context: Context) = runBusy {
+        pendingInviteCodeAfterSignIn = null
         stopActiveSharingAndNav(context)
         backend.signOut()
     }
@@ -226,16 +269,21 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun joinTeam(rawCodeOrLink: String) = runBusy {
+        val normalized = TeamRules.normalizeInviteCode(rawCodeOrLink)
         if (backend.currentUser.value == null) {
             if (backend.backendMode == TeamBackendMode.DEMO) {
                 backend.signIn("Rider")
             } else {
-                _toastMessage.value = "Please sign in first"
+                if (normalized.length == 6) {
+                    pendingInviteCodeAfterSignIn = normalized
+                    _toastMessage.value = "Sign in to join $normalized"
+                } else {
+                    _toastMessage.value = "Please sign in first"
+                }
                 return@runBusy
             }
         }
         val previousTeam = backend.currentTeam.value
-        val normalized = TeamRules.normalizeInviteCode(rawCodeOrLink)
         if (previousTeam != null && previousTeam.inviteCode != normalized) {
             stopActiveSharingAndNav()
         }
@@ -255,6 +303,11 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun leaveTeam(context: Context) = runBusy {
+        val user = backend.currentUser.value
+        val team = backend.currentTeam.value
+        if (user != null && team != null && TeamRules.validateLeave(team, user.uid) == LeaveValidationResult.Allowed) {
+            stopActiveSharingAndNav(context)
+        }
         when (val res = backend.leaveTeam()) {
             is TeamOpResult.Success -> {
                 stopActiveSharingAndNav(context)
@@ -266,6 +319,11 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disbandTeam(context: Context) = runBusy {
+        val user = backend.currentUser.value
+        val team = backend.currentTeam.value
+        if (user != null && team != null && team.captainUid == user.uid) {
+            stopActiveSharingAndNav(context)
+        }
         when (val res = backend.disbandTeam()) {
             is TeamOpResult.Success -> {
                 stopActiveSharingAndNav(context)
@@ -341,11 +399,17 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setActiveTeamRoute(routeId: String?) = runBusy {
-        backend.setActiveTeamRoute(routeId)
+        when (val res = backend.setActiveTeamRoute(routeId)) {
+            is TeamOpResult.Success -> Unit
+            is TeamOpResult.Error -> _toastMessage.value = res.message
+        }
     }
 
     fun deleteTeamRoute(routeId: String) = runBusy {
-        backend.deleteTeamRoute(routeId)
+        when (val res = backend.deleteTeamRoute(routeId)) {
+            is TeamOpResult.Success -> Unit
+            is TeamOpResult.Error -> _toastMessage.value = res.message
+        }
     }
 
     fun toRouteEntity(shared: TeamSharedRoute): RouteEntity {
@@ -413,17 +477,20 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setGroupConsent(sessionId: String, optIn: Boolean) = runBusy {
-        backend.setGroupSessionConsent(sessionId, optIn)
-        _toastMessage.value = if (optIn) "Opted in to group recording" else "Opted out — location won't be archived"
+        when (val res = backend.setGroupSessionConsent(sessionId, optIn)) {
+            is TeamOpResult.Success -> _toastMessage.value = if (optIn) "Opted in to group recording" else "Opted out — location won't be archived"
+            is TeamOpResult.Error -> _toastMessage.value = res.message
+        }
     }
 
     fun stopAndMergeGroupSession(localTrackId: String? = null) = runBusy {
+        val activeStartMs = backend.activeSession.value?.startedAtMs ?: 0L
         val localPts = if (!localTrackId.isNullOrBlank()) {
             withContext(Dispatchers.IO) {
-                trackRepo.getPoints(localTrackId).map {
-                    RawTrackPoint(it.timestampMs, it.lat, it.lon, it.filteredEleM ?: it.rawEleM ?: 0.0)
-                }
-            }
+                trackRepo.getPoints(localTrackId)
+                    .filter { activeStartMs <= 0L || it.timestampMs >= activeStartMs - 10_000L }
+                    .map { RawTrackPoint(it.timestampMs, it.lat, it.lon, it.filteredEleM ?: it.rawEleM ?: 0.0) }
+            }.takeIf { it.isNotEmpty() }
         } else {
             null
         }
@@ -434,7 +501,10 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteCompletedSession(sessionId: String) = runBusy {
-        backend.deleteCompletedSession(sessionId)
+        when (val res = backend.deleteCompletedSession(sessionId)) {
+            is TeamOpResult.Success -> Unit
+            is TeamOpResult.Error -> _toastMessage.value = res.message
+        }
     }
 
     fun buildMultiReplaySession(
@@ -444,10 +514,11 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         if (session.multiReplayJson.isBlank()) return null
         val obj = runCatching { JSONObject(session.multiReplayJson) }.getOrNull() ?: return null
         val rawParticipants = obj.optJSONArray("participants")
+        if (rawParticipants == null || rawParticipants.length() == 0) return null
         var startMs = obj.optLong("startMs", session.startedAtMs)
         var endMs = obj.optLong("endMs", session.endedAtMs ?: (startMs + 60_000L))
 
-        if (selectedUids != null && rawParticipants != null) {
+        if (selectedUids != null) {
             val filtered = JSONArray()
             var minTs = Long.MAX_VALUE
             var maxTs = Long.MIN_VALUE
@@ -492,17 +563,20 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun shareMemberGpx(context: Context, sessionTitle: String, summary: MemberTrackSummary) {
-        if (summary.gpxContent.isBlank()) {
+    fun shareMemberGpx(context: Context, session: GroupRecordingSession, summary: MemberTrackSummary) {
+        val gpxText = summary.gpxContent.ifBlank {
+            TeamTrackMerger.extractMemberGpx(session.mergedGpx, summary.displayName, session.title)
+        }
+        if (gpxText.isBlank()) {
             _toastMessage.value = "No GPX content available"
             return
         }
         runCatching {
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeTitle = sessionTitle.replace(Regex("[^A-Za-z0-9_-]+"), "_").ifBlank { "group_ride" }
+            val safeTitle = session.title.replace(Regex("[^A-Za-z0-9_-]+"), "_").ifBlank { "group_ride" }
             val safeName = summary.displayName.replace(Regex("[^A-Za-z0-9_-]+"), "_").ifBlank { "member" }
             val file = File(dir, "${safeTitle}_${safeName}.gpx")
-            file.writeText(summary.gpxContent, Charsets.UTF_8)
+            file.writeText(gpxText, Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/gpx+xml"

@@ -34,8 +34,8 @@ object TeamTrackMerger {
         proxy5s: List<RawTrackPoint>,
         gapThresholdMs: Long = DEFAULT_GAP_THRESHOLD_MS,
     ): Pair<List<RawTrackPoint>, String> {
-        val hi = highFreq.sortedBy { it.epochMs }.distinctBy { it.epochMs }
-        val px = proxy5s.sortedBy { it.epochMs }.distinctBy { it.epochMs }
+        val hi = sanitizePoints(highFreq).sortedBy { it.epochMs }.distinctBy { it.epochMs }
+        val px = sanitizePoints(proxy5s).sortedBy { it.epochMs }.distinctBy { it.epochMs }
 
         if (hi.isEmpty() && px.isEmpty()) return emptyList<RawTrackPoint>() to "No Data"
         if (hi.isEmpty()) return px to "5s Proxy"
@@ -276,6 +276,32 @@ object TeamTrackMerger {
             sin(dLon / 2) * sin(dLon / 2)
         return 2 * r * atan2(sqrt(a.coerceIn(0.0, 1.0)), sqrt((1.0 - a).coerceAtLeast(0.0)))
     }
+
+    fun extractMemberGpx(mergedGpx: String, memberName: String, sessionTitle: String): String {
+        if (mergedGpx.isBlank() || memberName.isBlank()) return ""
+        val targetName = escapeXml(memberName)
+        val regex = Regex("""<trk>\s*<name>(.*?)</name>[\s\S]*?</trk>""")
+        val match = regex.findAll(mergedGpx).firstOrNull { it.groupValues[1] == targetName } ?: return ""
+        return buildString(match.value.length + 256) {
+            appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+            appendLine("""<gpx version="1.1" creator="3D Ski Resort" xmlns="http://www.topografix.com/GPX/1/1">""")
+            appendLine("  <metadata><name>${escapeXml("$sessionTitle - $memberName")}</name></metadata>")
+            append("  ")
+            appendLine(match.value)
+            appendLine("</gpx>")
+        }
+    }
+
+    private fun sanitizePoints(points: List<RawTrackPoint>): List<RawTrackPoint> =
+        points.mapNotNull { pt ->
+            if (!pt.lat.isFinite() || !pt.lon.isFinite() || pt.lat !in -90.0..90.0 || pt.lon !in -180.0..180.0) {
+                null
+            } else if (!pt.ele.isFinite()) {
+                pt.copy(ele = 0.0)
+            } else {
+                pt
+            }
+        }
 
     private fun escapeXml(s: String): String = s
         .replace("&", "&amp;")

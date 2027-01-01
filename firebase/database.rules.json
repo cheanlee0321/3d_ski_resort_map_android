@@ -6,7 +6,7 @@
           ".read": "auth != null",
           "$uid": {
             ".write": "auth != null && auth.uid == $uid",
-            ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lon', 'updatedAtMs']) && newData.child('lat').isNumber() && newData.child('lon').isNumber() && newData.child('updatedAtMs').isNumber())"
+            ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lon', 'updatedAtMs']) && newData.child('lat').isNumber() && newData.child('lat').val() >= -90 && newData.child('lat').val() <= 90 && newData.child('lon').isNumber() && newData.child('lon').val() >= -180 && newData.child('lon').val() <= 180 && newData.child('updatedAtMs').isNumber())"
           }
         }
       }

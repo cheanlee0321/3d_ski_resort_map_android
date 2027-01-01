@@ -34,6 +34,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Production Firebase Spark-tier backend (Auth + Firestore + Realtime Database + Storage).
@@ -76,19 +77,20 @@ class FirebaseTeamBackend(
     private val backendScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listenerLock = Any()
     @Volatile private var isDestroyed = false
-    private var restoreJob: Job? = null
     private var membershipsListener: ListenerRegistration? = null
     private var teamListener: ListenerRegistration? = null
     private var routesListener: ListenerRegistration? = null
     private var sessionsListener: ListenerRegistration? = null
     private var locationsListener: ValueEventListener? = null
     private var listenedTeamId: String? = null
+    private val sessionsSnapshotGen = AtomicLong(0L)
+    @Volatile private var onDisconnectPath: String? = null
     private val proxyBuffer = ConcurrentHashMap<String, CopyOnWriteArrayList<RawTrackPoint>>()
     private val lastProxyTimestampByUid = ConcurrentHashMap<String, Long>()
     private val artifactFetchInFlight = ConcurrentHashMap.newKeySet<String>()
 
     init {
-        auth.currentUser?.let { fu ->
+        auth.currentUser?.takeUnless { it.isAnonymous }?.let { fu ->
             _currentUser.value = TeamUser(
                 uid = fu.uid,
                 displayName = fu.displayName ?: fu.email?.substringBefore("@") ?: "Skier",
@@ -174,10 +176,6 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun signOut() {
-        val jobToCancel = synchronized(listenerLock) {
-            restoreJob?.also { restoreJob = null }
-        }
-        jobToCancel?.cancel()
         clearMyLiveLocation()
         synchronized(listenerLock) {
             _currentUser.value = null
@@ -318,7 +316,7 @@ class FirebaseTeamBackend(
                 val newMember = TeamMember(
                     uid = user.uid,
                     displayName = user.displayName,
-                    colorHex = TeamRules.pickMemberColor(existing.members.size),
+                    colorHex = TeamRules.pickAvailableMemberColor(existing.members),
                     isCaptain = false,
                     joinedAtMs = System.currentTimeMillis(),
                 )
@@ -346,6 +344,12 @@ class FirebaseTeamBackend(
             txResult
         } catch (ce: CancellationException) {
             throw ce
+        } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                TeamOpResult.Error("Unable to join team (you may be blocked or lack permission)")
+            } else {
+                TeamOpResult.Error(e.message ?: "Failed to join team")
+            }
         } catch (e: Exception) {
             TeamOpResult.Error(e.message ?: "Failed to join team")
         }
@@ -379,9 +383,16 @@ class FirebaseTeamBackend(
                 return disbandTeam()
             }
             val teamRef = firestore.collection("teams").document(team.id)
-            firestore.runTransaction { tx ->
+            val txOutcome = firestore.runTransaction { tx ->
                 val snap = tx.get(teamRef)
-                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id) ?: return@runTransaction null
+                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id) ?: return@runTransaction "LEFT"
+                when (TeamRules.validateLeave(latest, user.uid)) {
+                    LeaveValidationResult.CaptainMustTransferOrDisband -> return@runTransaction "CAPTAIN_MUST_TRANSFER"
+                    LeaveValidationResult.Allowed -> Unit
+                }
+                if (latest.captainUid == user.uid) {
+                    return@runTransaction "DISBAND_SOLO"
+                }
                 val remaining = latest.members.filterNot { it.uid == user.uid }
                 tx.update(
                     teamRef,
@@ -390,8 +401,12 @@ class FirebaseTeamBackend(
                         "membersJson" to json.encodeToString(remaining),
                     ),
                 )
-                null
+                "LEFT"
             }.await()
+            when (txOutcome) {
+                "CAPTAIN_MUST_TRANSFER" -> return TeamOpResult.Error("Transfer captaincy or disband the team before leaving")
+                "DISBAND_SOLO" -> return disbandTeam()
+            }
             removeTeamFromJoinedAndFallback(team.id, user.uid)
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
@@ -402,11 +417,31 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun disbandTeam(): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Success(Unit)
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only the captain can disband")
         return try {
             clearMyLiveLocation()
             runCatching {
                 rtdb.getReference("teams/${team.id}/locations").removeValue().await()
+            }
+            // Best-effort cleanup of subcollections while isCaptain(teamId) still evaluates true
+            runCatching {
+                val routesSnap = firestore.collection("teams").document(team.id)
+                    .collection("routes").get().await()
+                for (doc in routesSnap.documents) {
+                    runCatching { doc.reference.delete().await() }
+                }
+            }
+            runCatching {
+                val sessionsSnap = firestore.collection("teams").document(team.id)
+                    .collection("sessions").get().await()
+                for (doc in sessionsSnap.documents) {
+                    runCatching { doc.reference.delete().await() }
+                }
+            }
+            runCatching {
+                File(appContext.filesDir, "team_sessions/${team.id}").deleteRecursively()
             }
             if (team.inviteCode.isNotBlank()) {
                 runCatching {
@@ -414,7 +449,7 @@ class FirebaseTeamBackend(
                 }
             }
             firestore.collection("teams").document(team.id).delete().await()
-            removeTeamFromJoinedAndFallback(team.id, _currentUser.value?.uid)
+            removeTeamFromJoinedAndFallback(team.id, user.uid)
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
             throw ce
@@ -424,13 +459,17 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun transferCaptain(targetUid: String): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only the captain can transfer")
+        if (targetUid == user.uid) return TeamOpResult.Error("Already the captain")
         return try {
             val teamRef = firestore.collection("teams").document(team.id)
             val err = firestore.runTransaction { tx ->
                 val snap = tx.get(teamRef)
                 val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id)
                     ?: return@runTransaction "Team not found"
+                if (latest.captainUid != user.uid) return@runTransaction "Only the captain can transfer"
                 if (latest.members.none { it.uid == targetUid }) return@runTransaction "Member not found"
                 val updated = latest.members.map { it.copy(isCaptain = it.uid == targetUid) }
                 tx.update(
@@ -451,12 +490,17 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun kickMember(targetUid: String, blacklist: Boolean): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only the captain can remove members")
+        if (targetUid == user.uid) return TeamOpResult.Error("Captain cannot kick self")
         return try {
             val teamRef = firestore.collection("teams").document(team.id)
-            firestore.runTransaction { tx ->
+            val err = firestore.runTransaction { tx ->
                 val snap = tx.get(teamRef)
-                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id) ?: return@runTransaction null
+                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id)
+                    ?: return@runTransaction "Team not found"
+                if (latest.captainUid != user.uid) return@runTransaction "Only the captain can remove members"
                 val remaining = latest.members.filterNot { it.uid == targetUid }
                 val updates = hashMapOf<String, Any>(
                     "memberUids" to FieldValue.arrayRemove(targetUid),
@@ -466,6 +510,7 @@ class FirebaseTeamBackend(
                 tx.update(teamRef, updates)
                 null
             }.await()
+            if (err != null) return TeamOpResult.Error(err)
             runCatching {
                 rtdb.getReference("teams/${team.id}/locations/$targetUid").removeValue().await()
             }
@@ -480,9 +525,19 @@ class FirebaseTeamBackend(
     override suspend fun publishLiveLocation(location: LiveMemberLocation, targetTeamId: String?) {
         val teamId = _currentTeam.value?.id ?: return
         if (targetTeamId != null && targetTeamId != teamId) return
-        val ref = rtdb.getReference("teams/$teamId/locations/${location.uid}")
+        val authUid = auth.currentUser?.uid ?: return
+        if (location.uid != authUid) return
+        val path = "teams/$teamId/locations/${location.uid}"
+        val ref = rtdb.getReference(path)
         try {
-            ref.onDisconnect().removeValue()
+            val prevPath = onDisconnectPath
+            if (prevPath != path) {
+                if (prevPath != null) {
+                    runCatching { rtdb.getReference(prevPath).onDisconnect().cancel() }
+                }
+                ref.onDisconnect().removeValue()
+                onDisconnectPath = path
+            }
             ref.setValue(
                 mapOf(
                     "uid" to location.uid,
@@ -506,9 +561,11 @@ class FirebaseTeamBackend(
     override suspend fun clearMyLiveLocation(targetTeamId: String?) {
         val teamId = targetTeamId ?: _currentTeam.value?.id ?: return
         val uid = _currentUser.value?.uid ?: return
-        runCatching {
-            rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
-        }
+        val path = "teams/$teamId/locations/$uid"
+        val ref = rtdb.getReference(path)
+        runCatching { ref.onDisconnect().cancel().await() }
+        if (onDisconnectPath == path) onDisconnectPath = null
+        runCatching { ref.removeValue().await() }
     }
 
     override suspend fun publishTeamRoute(
@@ -517,6 +574,7 @@ class FirebaseTeamBackend(
     ): TeamOpResult<TeamSharedRoute> {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can publish team routes")
         return try {
             val id = "troute_${UUID.randomUUID().toString().take(10)}"
             val wps = runCatching { json.decodeFromString<List<RouteWaypoint>>(route.waypointsJson) }.getOrDefault(emptyList())
@@ -532,11 +590,16 @@ class FirebaseTeamBackend(
                 updatedByName = user.displayName,
                 updatedAtMs = System.currentTimeMillis(),
             )
-            firestore.collection("teams").document(team.id)
-                .collection("routes").document(id)
-                .set(mapOf("json" to json.encodeToString(shared)))
-                .await()
-            if (setActive) setActiveTeamRoute(id)
+            val teamDocRef = firestore.collection("teams").document(team.id)
+            val routeDocRef = teamDocRef.collection("routes").document(id)
+            if (setActive) {
+                firestore.batch().apply {
+                    set(routeDocRef, mapOf("json" to json.encodeToString(shared)))
+                    update(teamDocRef, "activeRouteId", id)
+                }.commit().await()
+            } else {
+                routeDocRef.set(mapOf("json" to json.encodeToString(shared))).await()
+            }
             TeamOpResult.Success(shared)
         } catch (ce: CancellationException) {
             throw ce
@@ -552,6 +615,7 @@ class FirebaseTeamBackend(
     ): TeamOpResult<TeamSharedRoute> {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can update team routes")
         val current = _teamRoutes.value.firstOrNull { it.id == routeId }
             ?: return TeamOpResult.Error("Route not found")
         return try {
@@ -575,7 +639,9 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun setActiveTeamRoute(routeId: String?): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can change active route")
         return try {
             firestore.collection("teams").document(team.id)
                 .update("activeRouteId", routeId)
@@ -589,18 +655,19 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun deleteTeamRoute(routeId: String): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can delete team routes")
         return try {
-            firestore.collection("teams").document(team.id)
-                .collection("routes").document(routeId)
-                .delete()
-                .await()
+            val teamDocRef = firestore.collection("teams").document(team.id)
+            val routeDocRef = teamDocRef.collection("routes").document(routeId)
             if (team.activeRouteId == routeId) {
-                runCatching {
-                    firestore.collection("teams").document(team.id)
-                        .update("activeRouteId", null)
-                        .await()
-                }
+                firestore.batch().apply {
+                    delete(routeDocRef)
+                    update(teamDocRef, "activeRouteId", null)
+                }.commit().await()
+            } else {
+                routeDocRef.delete().await()
             }
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
@@ -617,6 +684,8 @@ class FirebaseTeamBackend(
     ): TeamOpResult<GroupRecordingSession> {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can start group recording")
+        if (_activeSession.value != null) return TeamOpResult.Error("A group recording session is already active")
         return try {
             proxyBuffer.clear()
             lastProxyTimestampByUid.clear()
@@ -632,13 +701,12 @@ class FirebaseTeamBackend(
                 startedAtMs = System.currentTimeMillis(),
                 consentedUids = listOf(user.uid),
             )
-            firestore.collection("teams").document(team.id)
-                .collection("sessions").document(id)
-                .set(mapOf("json" to json.encodeToString(session), "consentedUids" to listOf(user.uid)))
-                .await()
-            firestore.collection("teams").document(team.id)
-                .update("activeSessionId", id)
-                .await()
+            val teamDocRef = firestore.collection("teams").document(team.id)
+            val sessionDocRef = teamDocRef.collection("sessions").document(id)
+            firestore.batch().apply {
+                set(sessionDocRef, mapOf("json" to json.encodeToString(session), "consentedUids" to listOf(user.uid)))
+                update(teamDocRef, "activeSessionId", id)
+            }.commit().await()
             TeamOpResult.Success(session)
         } catch (ce: CancellationException) {
             throw ce
@@ -650,6 +718,12 @@ class FirebaseTeamBackend(
     override suspend fun setGroupSessionConsent(sessionId: String, optIn: Boolean): TeamOpResult<Unit> {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        val currentActive = _activeSession.value
+        if (currentActive != null && currentActive.id == sessionId &&
+            currentActive.consentedUids.contains(user.uid) == optIn
+        ) {
+            return TeamOpResult.Success(Unit)
+        }
         return try {
             val op = if (optIn) FieldValue.arrayUnion(user.uid) else FieldValue.arrayRemove(user.uid)
             firestore.collection("teams").document(team.id)
@@ -676,6 +750,9 @@ class FirebaseTeamBackend(
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
         val sess = _activeSession.value ?: return TeamOpResult.Error("No active session")
+        if (team.captainUid != user.uid) {
+            return TeamOpResult.Error("Only captain can stop group recording")
+        }
         return try {
             // Upload own 1s GPX to Firebase Storage if consented (best-effort so Spark plans without Blaze still merge)
             if (sess.consentedUids.contains(user.uid) && !myLocalTrackPoints.isNullOrEmpty()) {
@@ -746,13 +823,14 @@ class FirebaseTeamBackend(
                     .putBytes(merged.multiReplayJson.toByteArray(Charsets.UTF_8))
                     .await()
             }
-            firestore.collection("teams").document(team.id)
-                .collection("sessions").document(sess.id)
-                .set(mapOf("json" to json.encodeToString(completed), "consentedUids" to completed.consentedUids))
-                .await()
-            firestore.collection("teams").document(team.id)
-                .update("activeSessionId", null)
-                .await()
+            val teamDocRef = firestore.collection("teams").document(team.id)
+            val sessionDocRef = teamDocRef.collection("sessions").document(sess.id)
+            firestore.batch().apply {
+                set(sessionDocRef, mapOf("json" to json.encodeToString(completed), "consentedUids" to completed.consentedUids))
+                update(teamDocRef, "activeSessionId", null)
+            }.commit().await()
+            proxyBuffer.clear()
+            lastProxyTimestampByUid.clear()
             TeamOpResult.Success(completed.copy(mergedGpx = merged.mergedGpx, multiReplayJson = merged.multiReplayJson))
         } catch (ce: CancellationException) {
             throw ce
@@ -762,12 +840,23 @@ class FirebaseTeamBackend(
     }
 
     override suspend fun deleteCompletedSession(sessionId: String): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can delete sessions")
         return try {
             firestore.collection("teams").document(team.id)
                 .collection("sessions").document(sessionId)
                 .delete()
                 .await()
+            runCatching {
+                storage.reference.child("teams/${team.id}/sessions/$sessionId/merged.gpx").delete().await()
+            }
+            runCatching {
+                storage.reference.child("teams/${team.id}/sessions/$sessionId/multi_replay.json").delete().await()
+            }
+            runCatching {
+                storage.reference.child("teams/${team.id}/sessions/$sessionId/${user.uid}.gpx").delete().await()
+            }
             sessionCacheDir(team.id, sessionId).deleteRecursively()
             TeamOpResult.Success(Unit)
         } catch (ce: CancellationException) {
@@ -882,6 +971,9 @@ class FirebaseTeamBackend(
                     }
                     val myUid = _currentUser.value?.uid
                     val stillMember = parsed != null && (myUid == null || parsed.members.any { it.uid == myUid })
+                    if (!stillMember && snap.metadata.isFromCache) {
+                        return@addSnapshotListener
+                    }
                     if (!stillMember) {
                         myUid?.let { uid ->
                             backendScope.launch {
@@ -912,6 +1004,7 @@ class FirebaseTeamBackend(
             sessionsListener = firestore.collection("teams").document(teamId).collection("sessions")
                 .addSnapshotListener { snap, _ ->
                     if (snap == null) return@addSnapshotListener
+                    val gen = sessionsSnapshotGen.incrementAndGet()
                     val docs = snap.documents.mapNotNull { doc ->
                         val raw = doc.getString("json") ?: return@mapNotNull null
                         @Suppress("UNCHECKED_CAST")
@@ -926,8 +1019,16 @@ class FirebaseTeamBackend(
                             }.getOrNull()
                         }
                         val currentListened = synchronized(listenerLock) { listenedTeamId }
-                        if (isDestroyed || currentListened != teamId) return@launch
-                        _activeSession.value = all.firstOrNull { it.status == "active" }
+                        if (isDestroyed || currentListened != teamId || sessionsSnapshotGen.get() != gen) return@launch
+                        val activeId = _currentTeam.value?.activeSessionId
+                        val nextActive = all.firstOrNull { it.status == "active" && it.id == activeId }
+                            ?: all.filter { it.status == "active" }.maxByOrNull { it.startedAtMs }
+                        val prevActiveId = _activeSession.value?.id
+                        _activeSession.value = nextActive
+                        if (nextActive == null || (prevActiveId != null && prevActiveId != nextActive.id)) {
+                            proxyBuffer.clear()
+                            lastProxyTimestampByUid.clear()
+                        }
                         val completed = all
                             .filter { it.status == "completed" }
                             .sortedByDescending { it.endedAtMs ?: 0L }
@@ -963,9 +1064,15 @@ class FirebaseTeamBackend(
                         val updated = child.child("updatedAtMs").getValue(Long::class.java) ?: 0L
                         list.add(LiveMemberLocation(uid, name, color, lat, lon, ele, heading, speed, updated))
 
-                        if (isProxyCollector && updated > 0L) {
-                            val prevTs = lastProxyTimestampByUid.put(uid, updated)
-                            if (prevTs != updated) {
+                        if (isProxyCollector &&
+                            activeSess != null &&
+                            activeSess.consentedUids.contains(uid) &&
+                            updated > 0L &&
+                            updated >= activeSess.startedAtMs - 10_000L
+                        ) {
+                            val prevTs = lastProxyTimestampByUid[uid]
+                            if (prevTs == null || updated > prevTs) {
+                                lastProxyTimestampByUid[uid] = updated
                                 bufferCaptainProxyPoint(uid, RawTrackPoint(updated, lat, lon, ele ?: 0.0))
                             }
                         }
@@ -995,6 +1102,7 @@ class FirebaseTeamBackend(
         }
         locationsListener = null
         listenedTeamId = null
+        sessionsSnapshotGen.incrementAndGet()
         proxyBuffer.clear()
         lastProxyTimestampByUid.clear()
     }
@@ -1016,7 +1124,7 @@ class FirebaseTeamBackend(
             bannedUids = banned,
             activeRouteId = data["activeRouteId"] as? String,
             activeSessionId = data["activeSessionId"] as? String,
-            createdAtMs = (data["createdAtMs"] as? Long) ?: 0L,
+            createdAtMs = (data["createdAtMs"] as? Number)?.toLong() ?: 0L,
         )
     }
 

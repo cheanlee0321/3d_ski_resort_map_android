@@ -83,4 +83,52 @@ class TeamTrackMergerTest {
         assertTrue(merged.multiReplayJson.contains("Bob"))
         assertFalse(merged.multiReplayJson.contains("Charlie"))
     }
+
+    @Test
+    fun extractMemberGpxReturnsStandaloneValidGpxAndEmptyForUnknownMember() {
+        val t0 = 1_700_000_000_000L
+        val alice = TeamMember("u1", "Alice & Co", "#0284c7", isCaptain = true)
+        val bob = TeamMember("u2", "Bob", "#7c3aed", isCaptain = false)
+        val merged = TeamTrackMerger.buildMergedRecording(
+            sessionId = "s2",
+            title = "Powder Day",
+            activityType = "ski",
+            resortId = "niseko-united",
+            consentedMembers = listOf(alice, bob),
+            highFreqByUid = mapOf(
+                "u1" to listOf(
+                    RawTrackPoint(t0, 42.868, 140.690, 1100.0),
+                    RawTrackPoint(t0 + 10_000L, 42.865, 140.693, 980.0),
+                ),
+            ),
+            proxyByUid = mapOf(
+                "u2" to listOf(
+                    RawTrackPoint(t0, 42.867, 140.688, 1050.0),
+                    RawTrackPoint(t0 + 10_000L, 42.864, 140.691, 930.0),
+                ),
+            ),
+        )
+
+        val aliceGpx = TeamTrackMerger.extractMemberGpx(merged.mergedGpx, "Alice & Co", "Powder Day")
+        assertTrue(aliceGpx.contains("<gpx version=\"1.1\""))
+        assertTrue(aliceGpx.contains("<name>Alice &amp; Co</name>"))
+        assertFalse(aliceGpx.contains("<name>Bob</name>"))
+        assertEquals(1, Regex("<trk>").findAll(aliceGpx).count())
+        assertEquals("", TeamTrackMerger.extractMemberGpx(merged.mergedGpx, "Nobody", "Powder Day"))
+    }
+
+    @Test
+    fun mergeSanitizesNonFiniteAndOutOfRangeCoordinates() {
+        val t0 = 1_700_000_000_000L
+        val hi = listOf(
+            RawTrackPoint(t0, Double.NaN, 140.69, 1000.0),
+            RawTrackPoint(t0 + 1_000L, 95.0, 140.69, 1000.0),
+            RawTrackPoint(t0 + 2_000L, 42.86, 200.0, 1000.0),
+            RawTrackPoint(t0 + 3_000L, 42.86, 140.69, Double.NaN),
+        )
+        val (merged, source) = TeamTrackMerger.mergeMemberPoints(hi, emptyList())
+        assertEquals("1s High-Freq", source)
+        assertEquals(1, merged.size)
+        assertEquals(0.0, merged[0].ele, 1e-6)
+    }
 }

@@ -78,4 +78,14 @@ class TeamLogicTest {
         assertTrue(matrix.any { it })
         assertTrue(matrix.any { !it })
     }
+
+    @Test
+    fun pickAvailableMemberColorAvoidsColorsAlreadyInUse() {
+        val existing = listOf(
+            TeamMember("u0", "Cap", TeamRules.MEMBER_COLORS[0], isCaptain = true),
+            TeamMember("u2", "Alex", TeamRules.MEMBER_COLORS[2], isCaptain = false),
+        )
+        val picked = TeamRules.pickAvailableMemberColor(existing)
+        assertEquals(TeamRules.MEMBER_COLORS[1], picked)
+    }
 }

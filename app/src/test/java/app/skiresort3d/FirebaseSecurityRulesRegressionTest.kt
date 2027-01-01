@@ -33,6 +33,10 @@ class FirebaseSecurityRulesRegressionTest {
         assertTrue(validate.contains("lat"))
         assertTrue(validate.contains("lon"))
         assertTrue(validate.contains("updatedAtMs"))
+        assertTrue(validate.contains("-90"))
+        assertTrue(validate.contains("90"))
+        assertTrue(validate.contains("-180"))
+        assertTrue(validate.contains("180"))
     }
 
     @Test
@@ -60,11 +64,15 @@ class FirebaseSecurityRulesRegressionTest {
     fun firestoreRulesEnforceMemberCapBlacklistCaptainAndConsentGuards() {
         val rules = resolveFirebaseFile("firestore.rules").readText(Charsets.UTF_8)
         assertTrue(rules.contains("memberUids.size() <= 20"))
+        assertTrue(rules.contains("request.resource.data.captainUid in request.resource.data.memberUids"))
+        assertTrue(rules.contains("request.resource.data.memberUids.hasAll(resource.data.memberUids)"))
+        assertTrue(rules.contains("resource.data.memberUids.hasAll(request.resource.data.memberUids)"))
         assertTrue(rules.contains("bannedUids"))
         assertTrue(rules.contains("match /routes/{routeId}"))
         assertTrue(rules.contains("allow write: if isCaptain(teamId);"))
         assertTrue(rules.contains("match /sessions/{sessionId}"))
         assertTrue(rules.contains("hasOnly(['consentedUids'])"))
+        assertTrue(rules.contains("request.resource.data.consentedUids == resource.data.consentedUids"))
         assertTrue(rules.contains("match /inviteCodes/{code}"))
         assertTrue(rules.contains("captainUid == request.auth.uid"))
     }

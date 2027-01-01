@@ -657,10 +657,12 @@ fun SkiResortApp(
                                 exploreReplaySession = rs
                                 activeTab = AppTab.EXPLORE
                             }
+                        } else {
+                            teamViewModel.showMessage("Replay data unavailable or still loading")
                         }
                     },
                     onShareMergedGpx = { sess -> teamViewModel.shareMergedGpx(context, sess) },
-                    onShareMemberGpx = { sess, summary -> teamViewModel.shareMemberGpx(context, sess.title, summary) },
+                    onShareMemberGpx = { sess, summary -> teamViewModel.shareMemberGpx(context, sess, summary) },
                     onDeleteSession = teamViewModel::deleteCompletedSession,
                     onRopeToast = { msg -> teamViewModel.showMessage(msg) },
                     modifier = contentMod,

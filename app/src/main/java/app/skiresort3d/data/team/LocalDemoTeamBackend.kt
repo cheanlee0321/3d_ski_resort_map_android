@@ -319,6 +319,7 @@ class LocalDemoTeamBackend : TeamBackend {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
         if (team.captainUid != user.uid) return TeamOpResult.Error("Only the captain can transfer")
+        if (targetUid == user.uid) return TeamOpResult.Error("Already the captain")
         if (team.members.none { it.uid == targetUid }) return TeamOpResult.Error("Member not found")
         _currentTeam.value = team.copy(
             captainUid = targetUid,
@@ -410,14 +411,18 @@ class LocalDemoTeamBackend : TeamBackend {
     }
 
     override suspend fun setActiveTeamRoute(routeId: String?): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can change active route")
         _currentTeam.value = team.copy(activeRouteId = routeId)
         saveActiveStateToMap()
         return TeamOpResult.Success(Unit)
     }
 
     override suspend fun deleteTeamRoute(routeId: String): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can delete team routes")
         _teamRoutes.value = _teamRoutes.value.filterNot { it.id == routeId }
         if (team.activeRouteId == routeId) {
             _currentTeam.value = team.copy(activeRouteId = null)
@@ -433,6 +438,8 @@ class LocalDemoTeamBackend : TeamBackend {
     ): TeamOpResult<GroupRecordingSession> {
         val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can start group recording")
+        if (_activeSession.value != null) return TeamOpResult.Error("A group recording session is already active")
         val now = System.currentTimeMillis()
         proxyBuffer.clear()
         demoTracks.clear()
@@ -481,8 +488,12 @@ class LocalDemoTeamBackend : TeamBackend {
     override suspend fun stopAndMergeGroupSession(
         myLocalTrackPoints: List<RawTrackPoint>?,
     ): TeamOpResult<GroupRecordingSession> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
         val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
         val sess = _activeSession.value ?: return TeamOpResult.Error("No active group recording")
+        if (team.captainUid != user.uid) {
+            return TeamOpResult.Error("Only captain can stop group recording")
+        }
         val now = System.currentTimeMillis()
         val startMs = minOf(sess.startedAtMs, now - 180_000L)
         val consentedMembers = team.members.filter { sess.consentedUids.contains(it.uid) }
@@ -557,11 +568,16 @@ class LocalDemoTeamBackend : TeamBackend {
         _completedSessions.value = listOf(completed) + _completedSessions.value
         _activeSession.value = null
         _currentTeam.value = team.copy(activeSessionId = null)
+        proxyBuffer.clear()
+        demoTracks.clear()
         saveActiveStateToMap()
         return TeamOpResult.Success(completed)
     }
 
     override suspend fun deleteCompletedSession(sessionId: String): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        if (team.captainUid != user.uid) return TeamOpResult.Error("Only captain can delete sessions")
         _completedSessions.value = _completedSessions.value.filterNot { it.id == sessionId }
         saveActiveStateToMap()
         return TeamOpResult.Success(Unit)
@@ -628,7 +644,10 @@ class LocalDemoTeamBackend : TeamBackend {
                     updatedAtMs = nowMs - ageOffset,
                 ),
             )
-            bufferCaptainProxyPoint(runner.uid, RawTrackPoint(nowMs, lat, lon, ele))
+            val activeSess = _activeSession.value
+            if (activeSess != null && nowMs >= activeSess.startedAtMs - 10_000L) {
+                bufferCaptainProxyPoint(runner.uid, RawTrackPoint(nowMs, lat, lon, ele))
+            }
         }
         _liveLocations.value = result
     }

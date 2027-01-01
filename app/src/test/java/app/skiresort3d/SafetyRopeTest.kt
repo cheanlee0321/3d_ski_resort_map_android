@@ -126,7 +126,7 @@ class SafetyRopeTest {
         assertNotNull(relayed)
         assertEquals(2, relayed!!.ttl)
 
-        // Duplicate seq ignored
+        // Duplicate seq ignored within 10s
         assertTrue(sm.onPacketReceived(pkt, -65, 11_000L).isEmpty())
         assertEquals(0, sm.pendingRelayCount())
 
@@ -136,6 +136,11 @@ class SafetyRopeTest {
         assertEquals(42.862, live[0].lat, 1e-6)
         assertEquals(5_000L, live[0].updatedAtMs)
         assertTrue(live[0].displayName.contains("SOS"))
+
+        // Same seq accepted after >= 10s (handles peer restart seq reset)
+        assertTrue(sm.onPacketReceived(pkt, -62, 21_000L).isEmpty())
+        assertEquals(1, sm.pendingRelayCount())
+        assertEquals(-62, sm.peerForSlot(0)?.lastRssi)
     }
 
     @Test

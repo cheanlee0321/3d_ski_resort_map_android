@@ -41,6 +41,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import app.skiresort3d.MainActivity
 import app.skiresort3d.R
 import app.skiresort3d.data.ble.RopeAlertEvent
@@ -144,8 +145,10 @@ class BleSafetyRopeService : Service() {
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
-            synchronized(ropeLock) {
-                isAdvertising = false
+            if (errorCode != AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
+                synchronized(ropeLock) {
+                    isAdvertising = false
+                }
             }
         }
     }
@@ -193,28 +196,58 @@ class BleSafetyRopeService : Service() {
             return
         }
         runCatching {
-            device.connectGatt(
+            val closed = AtomicBoolean(false)
+            val gattRef = arrayOfNulls<BluetoothGatt>(1)
+            val closeGatt: (BluetoothGatt?) -> Unit = { g ->
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { g?.disconnect() }
+                    runCatching { g?.close() }
+                }
+            }
+            val timeoutJob = scope.launch {
+                delay(5_000L)
+                closeGatt(gattRef[0])
+            }
+            gattRef[0] = device.connectGatt(
                 this,
                 false,
                 object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            timeoutJob.cancel()
+                            closeGatt(gatt)
+                            return
+                        }
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            runCatching { gatt.discoverServices() }
+                            if (closed.get()) {
+                                closeGatt(gatt)
+                                return
+                            }
+                            runCatching { gatt.discoverServices() }.onFailure {
+                                timeoutJob.cancel()
+                                closeGatt(gatt)
+                            }
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            runCatching { gatt.close() }
+                            timeoutJob.cancel()
+                            closeGatt(gatt)
                         }
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            runCatching { gatt.disconnect(); gatt.close() }
+                        if (status != BluetoothGatt.GATT_SUCCESS || closed.get()) {
+                            timeoutJob.cancel()
+                            closeGatt(gatt)
                             return
                         }
                         val ch = gatt.getService(IOS_SERVICE_UUID)?.getCharacteristic(IOS_PACKET_CHAR_UUID)
                         if (ch != null) {
-                            runCatching { gatt.readCharacteristic(ch) }
+                            runCatching { gatt.readCharacteristic(ch) }.onFailure {
+                                timeoutJob.cancel()
+                                closeGatt(gatt)
+                            }
                         } else {
-                            runCatching { gatt.disconnect(); gatt.close() }
+                            timeoutJob.cancel()
+                            closeGatt(gatt)
                         }
                     }
 
@@ -224,12 +257,13 @@ class BleSafetyRopeService : Service() {
                         characteristic: BluetoothGattCharacteristic,
                         status: Int,
                     ) {
+                        timeoutJob.cancel()
                         if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == IOS_PACKET_CHAR_UUID) {
                             @Suppress("DEPRECATION")
                             val value = characteristic.value
                             if (value != null) ingestRawPayload(value, rssi)
                         }
-                        runCatching { gatt.disconnect(); gatt.close() }
+                        closeGatt(gatt)
                     }
 
                     override fun onCharacteristicRead(
@@ -238,13 +272,17 @@ class BleSafetyRopeService : Service() {
                         value: ByteArray,
                         status: Int,
                     ) {
+                        timeoutJob.cancel()
                         if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == IOS_PACKET_CHAR_UUID) {
                             ingestRawPayload(value, rssi)
                         }
-                        runCatching { gatt.disconnect(); gatt.close() }
+                        closeGatt(gatt)
                     }
                 },
             )
+            if (gattRef[0] == null) {
+                timeoutJob.cancel()
+            }
         }
     }
 

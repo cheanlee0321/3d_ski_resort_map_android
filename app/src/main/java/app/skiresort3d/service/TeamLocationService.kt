@@ -70,6 +70,12 @@ object TeamLocationBridge {
     @Volatile
     var identityProvider: (() -> Triple<String, String, String>?)? = null
 
+    @Volatile
+    var startPending: Boolean = false
+
+    @Volatile
+    var pendingTeamId: String? = null
+
     fun setState(next: TeamSharingState) {
         _state.value = next
     }
@@ -118,6 +124,7 @@ class TeamLocationService : Service() {
             }
             val id = TeamLocationBridge.identityProvider?.invoke() ?: return
             val activeTeamId = teamId?.takeIf { it.isNotBlank() } ?: return
+            val gen = sessionGeneration
             val memberLoc = LiveMemberLocation(
                 uid = id.first,
                 displayName = id.second,
@@ -131,7 +138,7 @@ class TeamLocationService : Service() {
             )
             serviceScope.launch {
                 publishMutex.withLock {
-                    if (isStopping) return@withLock
+                    if (isStopping || sessionGeneration != gen) return@withLock
                     TeamLocationBridge.onPublish?.invoke(activeTeamId, memberLoc)
                 }
             }
@@ -147,10 +154,18 @@ class TeamLocationService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                val prevTeamId = teamId
                 intervalSec = intent.getIntExtra(EXTRA_INTERVAL_SEC, 5).coerceIn(3, 30)
                 autoStopMinutes = intent.getIntExtra(EXTRA_AUTO_STOP_MIN, 0).coerceAtLeast(0)
                 teamId = intent.getStringExtra(EXTRA_TEAM_ID)
                 teamName = intent.getStringExtra(EXTRA_TEAM_NAME) ?: "Team"
+                if (!prevTeamId.isNullOrBlank() && prevTeamId != teamId) {
+                    serviceScope.launch {
+                        publishMutex.withLock {
+                            runCatching { TeamLocationBridge.onClear?.invoke(prevTeamId) }
+                        }
+                    }
+                }
                 startSharing()
             }
             ACTION_STOP -> stopSharingAndSelf()
@@ -170,12 +185,14 @@ class TeamLocationService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun startSharing() {
+        TeamLocationBridge.startPending = false
+        TeamLocationBridge.pendingTeamId = null
         if (!hasLocationPermission()) {
             TeamLocationBridge.setState(TeamSharingState(isSharing = false))
             stopSelf()
             return
         }
-        sessionGeneration++
+        val gen = ++sessionGeneration
         isStopping = false
         clearedOnStop = false
         val notif = buildNotification()
@@ -210,16 +227,17 @@ class TeamLocationService : Service() {
             .setMinUpdateIntervalMillis((intervalSec * 500L).coerceAtLeast(1500L))
             .build()
         runCatching {
+            fusedClient.removeLocationUpdates(locationCallback)
             fusedClient.requestLocationUpdates(req, locationCallback, Looper.getMainLooper())
             // Seed immediately from lastLocation for snappy emulator/device feedback
             val activeTeamId = teamId?.takeIf { it.isNotBlank() }
             if (activeTeamId != null) {
                 fusedClient.lastLocation.addOnSuccessListener { loc ->
-                    if (isStopping || loc == null) return@addOnSuccessListener
+                    if (isStopping || sessionGeneration != gen || loc == null) return@addOnSuccessListener
                     val id = TeamLocationBridge.identityProvider?.invoke() ?: return@addOnSuccessListener
                     serviceScope.launch {
                         publishMutex.withLock {
-                            if (isStopping) return@withLock
+                            if (isStopping || sessionGeneration != gen) return@withLock
                             TeamLocationBridge.onPublish?.invoke(
                                 activeTeamId,
                                 LiveMemberLocation(
@@ -244,13 +262,17 @@ class TeamLocationService : Service() {
             autoStopJob = serviceScope.launch(Dispatchers.Default) {
                 delay(autoStopMinutes * 60_000L)
                 withContext(Dispatchers.Main) {
-                    stopSharingAndSelf()
+                    if (sessionGeneration == gen) {
+                        stopSharingAndSelf()
+                    }
                 }
             }
         }
     }
 
     private fun stopSharingAndSelf() {
+        TeamLocationBridge.startPending = false
+        TeamLocationBridge.pendingTeamId = null
         val stopGen = sessionGeneration
         val clearedTeamId = teamId
         isStopping = true
@@ -303,6 +325,8 @@ class TeamLocationService : Service() {
     }
 
     override fun onDestroy() {
+        TeamLocationBridge.startPending = false
+        TeamLocationBridge.pendingTeamId = null
         isStopping = true
         autoStopJob?.cancel()
         releaseWakeLock()
@@ -397,13 +421,20 @@ class TeamLocationService : Service() {
                 putExtra(EXTRA_INTERVAL_SEC, intervalSec)
                 putExtra(EXTRA_AUTO_STOP_MIN, autoStopMinutes)
             }
+            TeamLocationBridge.startPending = true
+            TeamLocationBridge.pendingTeamId = teamId?.takeIf { it.isNotBlank() }
             runCatching {
                 context.startForegroundService(intent)
+            }.onFailure {
+                TeamLocationBridge.startPending = false
+                TeamLocationBridge.pendingTeamId = null
             }
         }
 
         fun stop(context: Context) {
-            if (!TeamLocationBridge.state.value.isSharing) return
+            if (!TeamLocationBridge.state.value.isSharing && !TeamLocationBridge.startPending) return
+            TeamLocationBridge.startPending = false
+            TeamLocationBridge.pendingTeamId = null
             val intent = Intent(context, TeamLocationService::class.java).apply { action = ACTION_STOP }
             runCatching {
                 context.startService(intent)
