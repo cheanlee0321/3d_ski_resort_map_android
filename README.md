@@ -18,7 +18,7 @@ Native **Kotlin + Jetpack Compose** Android companion app (`app.skiresort3d`) fo
   - **Resorts 3D**: Prefecture-grouped list of **81 Japanese ski resorts & BC backcountry zones** (16 prefectures, North to South), one-tap nearest-resort GPS shortcut, and on-demand offline 3D pack download / SHA-256 update / delete management (`PackDownloadManager`, `maps-v1`), plus WebView 3D features: GPU terrain analysis (slope / avalanche 30°+ / aspect / flat-warning / ray-marched solar shadow / `0°C` freezing level), **Last-Lift** return countdown, and **Season Heatmap** / run bagging.
   - **Explore / Plan**: Shared **MapLibre GL JS** Japan-wide terrain map with real-time `contour://` lines, BRouter/ORS trail routing, multi-day itineraries, ECMWF route weather, and explicit **`Enter Offline 3D Resort ▸`** switching.
   - **Records & 3D Replay**: Unified manager for saved ski plans, hiking routes, and recorded/imported GPS tracks (`GPX` / `FIT` / `TCX`) with Room/SQLite persistence, interactive elevation/speed charts (`TrackCharts`), and **3D Replay** fly-through with photo/video clips & `WebCodecs` MP4 + GPX export streamed via `WebMessagePort`.
-  - **Team**: Dual backend — public APKs ship in **Offline Demo Mode (`LocalDemoTeamBackend`)** when `app/google-services.json` is omitted (zero personal Firebase credentials embedded), and automatically switch to **Firebase Live Mode (`FirebaseTeamBackend`)** when you place your own `app/google-services.json` (see [FIREBASE_SETUP.md](FIREBASE_SETUP.md)) for live 5-second location sharing, 6-character invite codes / deep links (`skiresort3d://join/<CODE>`) / QR Code scanner, leader route publishing, and multi-user group recording merged via Firebase Storage.
+  - **Team**: Supports **multi-team / multi-squad grouping** (creating or joining multiple teams and switching between active squads) with a dual backend — public APKs ship in **Offline Demo Mode (`LocalDemoTeamBackend`)** when `app/google-services.json` is omitted (zero personal Firebase credentials embedded), and automatically switch to **Firebase Live Mode (`FirebaseTeamBackend`)** when you place your own `app/google-services.json` (see [FIREBASE_SETUP.md](FIREBASE_SETUP.md)) for live 5-second location sharing, 6-character invite codes / deep links (`skiresort3d://join/<CODE>`) / QR Code scanner, leader route publishing, and multi-user group recording merged via Firebase Storage.
 - **Dual-Mode GPS Recording & Analytics (`ski` / `hike`)**:
   - Foreground location service (`1 s` standard / `3–5 s` battery-saver) with per-point Room writes.
   - Native Kotlin stats: automatic **ski run / lift / walk / idle** segmentation with pack DEM + barometer elevation fusion, or **hike moving / rest** segmentation with 3 m hysteresis ascent/descent.
@@ -59,6 +59,12 @@ python scripts/package_release_packs.py --tag maps-v1
 - **Map Bridge & Export**: AndroidX WebKit (`WebViewAssetLoader`, `WebMessagePort`), `window.SkiResortBridge` / `AndroidHost`, `WebCodecs` MP4 + GPX export bridge
 - **Location, Sensors & Safety**: Google Play Services Location (`FusedLocationProviderClient`), Foreground Service, Barometer & Compass sensors, **Camera2** (`TYPE_ROTATION_VECTOR` AR peak finder), **Bluetooth LE** (Safety Rope)
 - **Team Backend (Optional)**: Firebase Spark (Auth, Firestore, Realtime Database, Storage, Messaging), Credential Manager, ZXing & Google Code Scanner
+
+---
+
+## Feature Inspiration & References
+
+The feature design of this app draws inspiration from leading outdoor, ski, and mountain apps—including **Strava**, **FATMAP**, **YAMAP**, **Tabide**, **SnowCompass**, **Relive**, and **PEAKSTW**—covering 3D terrain & slope analysis, trail and multi-day itinerary planning, 3D fly-through replay, activity analytics & heatmaps, ski resort navigation, AR peak finding, and group safety. All code and offline 3D pipelines in this repository are independently implemented.
 
 ---
 
