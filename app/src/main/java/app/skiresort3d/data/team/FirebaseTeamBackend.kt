@@ -1,0 +1,1031 @@
+package app.skiresort3d.data.team
+
+import android.content.Context
+import app.skiresort3d.data.db.RouteEntity
+import app.skiresort3d.data.io.TrackFileImporter
+import app.skiresort3d.data.model.RouteWaypoint
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ValueEventListener
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.storage.FirebaseStorage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Production Firebase Spark-tier backend (Auth + Firestore + Realtime Database + Storage).
+ * Activated automatically whenever `app/google-services.json` is present.
+ */
+class FirebaseTeamBackend(
+    context: Context,
+) : TeamBackend {
+    override val backendMode: TeamBackendMode = TeamBackendMode.FIREBASE
+
+    private val appContext: Context = context.applicationContext
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance()
+    private val rtdb: FirebaseDatabase = FirebaseDatabase.getInstance()
+    private val storage: FirebaseStorage = FirebaseStorage.getInstance()
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val _currentUser = MutableStateFlow<TeamUser?>(null)
+    override val currentUser: StateFlow<TeamUser?> = _currentUser.asStateFlow()
+
+    private val _joinedTeams = MutableStateFlow<List<TeamInfo>>(emptyList())
+    override val joinedTeams: StateFlow<List<TeamInfo>> = _joinedTeams.asStateFlow()
+
+    private val _currentTeam = MutableStateFlow<TeamInfo?>(null)
+    override val currentTeam: StateFlow<TeamInfo?> = _currentTeam.asStateFlow()
+
+    private val _liveLocations = MutableStateFlow<List<LiveMemberLocation>>(emptyList())
+    override val liveLocations: StateFlow<List<LiveMemberLocation>> = _liveLocations.asStateFlow()
+
+    private val _teamRoutes = MutableStateFlow<List<TeamSharedRoute>>(emptyList())
+    override val teamRoutes: StateFlow<List<TeamSharedRoute>> = _teamRoutes.asStateFlow()
+
+    private val _activeSession = MutableStateFlow<GroupRecordingSession?>(null)
+    override val activeSession: StateFlow<GroupRecordingSession?> = _activeSession.asStateFlow()
+
+    private val _completedSessions = MutableStateFlow<List<GroupRecordingSession>>(emptyList())
+    override val completedSessions: StateFlow<List<GroupRecordingSession>> = _completedSessions.asStateFlow()
+
+    private val prefs = appContext.getSharedPreferences("team_prefs", Context.MODE_PRIVATE)
+    private val backendScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val listenerLock = Any()
+    @Volatile private var isDestroyed = false
+    private var restoreJob: Job? = null
+    private var membershipsListener: ListenerRegistration? = null
+    private var teamListener: ListenerRegistration? = null
+    private var routesListener: ListenerRegistration? = null
+    private var sessionsListener: ListenerRegistration? = null
+    private var locationsListener: ValueEventListener? = null
+    private var listenedTeamId: String? = null
+    private val proxyBuffer = ConcurrentHashMap<String, CopyOnWriteArrayList<RawTrackPoint>>()
+    private val lastProxyTimestampByUid = ConcurrentHashMap<String, Long>()
+    private val artifactFetchInFlight = ConcurrentHashMap.newKeySet<String>()
+
+    init {
+        auth.currentUser?.let { fu ->
+            _currentUser.value = TeamUser(
+                uid = fu.uid,
+                displayName = fu.displayName ?: fu.email?.substringBefore("@") ?: "Skier",
+                email = fu.email.orEmpty(),
+                photoUrl = fu.photoUrl?.toString(),
+            )
+            attachMembershipsListener(fu.uid)
+        }
+    }
+
+    private fun getSavedActiveTeamId(uid: String): String? =
+        prefs.getString("active_team_$uid", null)
+
+    private fun saveActiveTeamId(uid: String, teamId: String?) {
+        prefs.edit().apply {
+            if (teamId == null) remove("active_team_$uid") else putString("active_team_$uid", teamId)
+        }.apply()
+    }
+
+    private fun upsertJoinedTeam(team: TeamInfo) {
+        _joinedTeams.update { list ->
+            if (list.any { it.id == team.id }) {
+                list.map { if (it.id == team.id) team else it }
+            } else {
+                (list + team).sortedBy { it.createdAtMs }
+            }
+        }
+    }
+
+    private fun clearTransientTeamState() {
+        proxyBuffer.clear()
+        lastProxyTimestampByUid.clear()
+        _liveLocations.value = emptyList()
+        _teamRoutes.value = emptyList()
+        _activeSession.value = null
+        _completedSessions.value = emptyList()
+    }
+
+    private fun removeTeamFromJoinedAndFallback(removedTeamId: String, uid: String?) {
+        _joinedTeams.update { list -> list.filterNot { it.id == removedTeamId } }
+        val wasActive = synchronized(listenerLock) { listenedTeamId == removedTeamId }
+        if (wasActive || _currentTeam.value?.id == removedTeamId) {
+            detachTeamListeners()
+            clearTransientTeamState()
+            val next = _joinedTeams.value.firstOrNull()
+            if (next != null) {
+                uid?.let { saveActiveTeamId(it, next.id) }
+                _currentTeam.value = next
+                attachTeamListeners(next.id)
+            } else {
+                uid?.let { saveActiveTeamId(it, null) }
+                _currentTeam.value = null
+            }
+        }
+    }
+
+    override suspend fun signIn(displayNameOverride: String?, idToken: String?): TeamOpResult<TeamUser> {
+        return try {
+            val result = if (!idToken.isNullOrBlank()) {
+                val cred = GoogleAuthProvider.getCredential(idToken, null)
+                auth.signInWithCredential(cred).await()
+            } else {
+                return TeamOpResult.Error("Google ID token is required for Firebase sign-in")
+            }
+            val fu = result.user ?: return TeamOpResult.Error("Authentication failed")
+            val user = TeamUser(
+                uid = fu.uid,
+                displayName = displayNameOverride?.takeIf { it.isNotBlank() }
+                    ?: fu.displayName
+                    ?: fu.email?.substringBefore("@")
+                    ?: "Skier",
+                email = fu.email.orEmpty(),
+                photoUrl = fu.photoUrl?.toString(),
+            )
+            _currentUser.value = user
+            attachMembershipsListener(user.uid)
+            TeamOpResult.Success(user)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Sign-in failed")
+        }
+    }
+
+    override suspend fun signOut() {
+        val jobToCancel = synchronized(listenerLock) {
+            restoreJob?.also { restoreJob = null }
+        }
+        jobToCancel?.cancel()
+        clearMyLiveLocation()
+        synchronized(listenerLock) {
+            _currentUser.value = null
+            membershipsListener?.remove(); membershipsListener = null
+            detachTeamListenersLocked()
+        }
+        auth.signOut()
+        _joinedTeams.value = emptyList()
+        _currentTeam.value = null
+        clearTransientTeamState()
+    }
+
+    private fun attachMembershipsListener(uid: String) {
+        synchronized(listenerLock) {
+            if (isDestroyed || _currentUser.value?.uid != uid || auth.currentUser?.uid != uid) return
+            membershipsListener?.remove()
+            membershipsListener = firestore.collection("teams")
+                .whereArrayContains("memberUids", uid)
+                .addSnapshotListener { snap, error ->
+                    if (error != null || snap == null || isDestroyed) return@addSnapshotListener
+                    if (_currentUser.value?.uid != uid) return@addSnapshotListener
+                    val teams = snap.documents.mapNotNull { doc ->
+                        parseTeamDoc(doc.data ?: emptyMap(), doc.id)
+                    }.sortedBy { it.createdAtMs }
+                    _joinedTeams.value = teams
+                    val currentId = synchronized(listenerLock) { listenedTeamId }
+                    when {
+                        currentId != null && teams.any { it.id == currentId } -> {
+                            // Keep current active team; update summary if needed via teamListener
+                        }
+                        currentId != null && snap.metadata.isFromCache -> {
+                            // Ignore stale cache snapshot right after creating/joining a new team
+                            return@addSnapshotListener
+                        }
+                        teams.isNotEmpty() -> {
+                            val savedId = getSavedActiveTeamId(uid)
+                            val next = teams.firstOrNull { it.id == savedId } ?: teams.first()
+                            saveActiveTeamId(uid, next.id)
+                            clearTransientTeamState()
+                            _currentTeam.value = next
+                            attachTeamListeners(next.id)
+                        }
+                        else -> {
+                            detachTeamListeners()
+                            saveActiveTeamId(uid, null)
+                            _currentTeam.value = null
+                            clearTransientTeamState()
+                        }
+                    }
+                }
+        }
+    }
+
+    override suspend fun createTeam(name: String): TeamOpResult<TeamInfo> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Sign in first")
+        return try {
+            val teamId = "team_${UUID.randomUUID().toString().take(10)}"
+            val now = System.currentTimeMillis()
+            val member = TeamMember(
+                uid = user.uid,
+                displayName = user.displayName,
+                colorHex = TeamRules.pickMemberColor(0),
+                isCaptain = true,
+                joinedAtMs = now,
+            )
+            val cleanName = name.trim().ifBlank { "Alpine Squad" }
+            var createdTeam: TeamInfo? = null
+            for (attempt in 0 until 5) {
+                val code = TeamRules.generateInviteCode()
+                val team = TeamInfo(
+                    id = teamId,
+                    name = cleanName,
+                    inviteCode = code,
+                    captainUid = user.uid,
+                    members = listOf(member),
+                    createdAtMs = now,
+                )
+                val payload = hashMapOf(
+                    "id" to team.id,
+                    "name" to team.name,
+                    "inviteCode" to team.inviteCode,
+                    "captainUid" to team.captainUid,
+                    "memberUids" to listOf(user.uid),
+                    "membersJson" to json.encodeToString(team.members),
+                    "bannedUids" to emptyList<String>(),
+                    "activeRouteId" to null,
+                    "activeSessionId" to null,
+                    "createdAtMs" to now,
+                )
+                val teamRef = firestore.collection("teams").document(teamId)
+                val codeRef = firestore.collection("inviteCodes").document(code)
+                val claimed = firestore.runTransaction { tx ->
+                    if (tx.get(codeRef).exists()) return@runTransaction false
+                    tx.set(teamRef, payload)
+                    tx.set(codeRef, mapOf("teamId" to teamId))
+                    true
+                }.await()
+                if (claimed) {
+                    createdTeam = team
+                    break
+                }
+            }
+            val finalTeam = createdTeam ?: return TeamOpResult.Error("Failed to allocate unique invite code")
+            if (_currentTeam.value != null && _currentTeam.value?.id != teamId) {
+                clearMyLiveLocation()
+                clearTransientTeamState()
+            }
+            upsertJoinedTeam(finalTeam)
+            saveActiveTeamId(user.uid, teamId)
+            _currentTeam.value = finalTeam
+            attachTeamListeners(teamId)
+            TeamOpResult.Success(finalTeam)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to create team")
+        }
+    }
+
+    override suspend fun joinTeam(inviteCode: String): TeamOpResult<TeamInfo> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Sign in first")
+        val code = TeamRules.normalizeInviteCode(inviteCode)
+        if (code.length != 6) return TeamOpResult.Error("Invalid 6-character code")
+        return try {
+            val codeDoc = firestore.collection("inviteCodes").document(code).get().await()
+            val teamId = codeDoc.getString("teamId") ?: return TeamOpResult.Error("Invite code not found")
+            val teamRef = firestore.collection("teams").document(teamId)
+            val txResult = firestore.runTransaction { tx ->
+                val teamSnap = tx.get(teamRef)
+                val existing = parseTeamDoc(teamSnap.data ?: emptyMap(), teamId)
+                    ?: return@runTransaction TeamOpResult.Error("Team not found")
+                when (TeamRules.validateJoin(existing, user.uid)) {
+                    JoinValidationResult.AlreadyMember -> return@runTransaction TeamOpResult.Success(existing)
+                    JoinValidationResult.Banned -> return@runTransaction TeamOpResult.Error("You are blocked from this team")
+                    JoinValidationResult.TeamFull -> return@runTransaction TeamOpResult.Error("Team is full (max ${TeamRules.MAX_MEMBERS})")
+                    JoinValidationResult.Allowed -> Unit
+                }
+                val newMember = TeamMember(
+                    uid = user.uid,
+                    displayName = user.displayName,
+                    colorHex = TeamRules.pickMemberColor(existing.members.size),
+                    isCaptain = false,
+                    joinedAtMs = System.currentTimeMillis(),
+                )
+                val updatedMembers = existing.members + newMember
+                tx.update(
+                    teamRef,
+                    mapOf(
+                        "memberUids" to FieldValue.arrayUnion(user.uid),
+                        "membersJson" to json.encodeToString(updatedMembers),
+                    ),
+                )
+                TeamOpResult.Success(existing.copy(members = updatedMembers))
+            }.await()
+            if (txResult is TeamOpResult.Success) {
+                val joined = txResult.value
+                if (_currentTeam.value != null && _currentTeam.value?.id != teamId) {
+                    clearMyLiveLocation()
+                    clearTransientTeamState()
+                }
+                upsertJoinedTeam(joined)
+                saveActiveTeamId(user.uid, teamId)
+                _currentTeam.value = joined
+                attachTeamListeners(teamId)
+            }
+            txResult
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to join team")
+        }
+    }
+
+    override suspend fun selectTeam(teamId: String): TeamOpResult<TeamInfo> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Sign in first")
+        val target = _joinedTeams.value.firstOrNull { it.id == teamId }
+            ?: return TeamOpResult.Error("Team not found")
+        val alreadyActive = synchronized(listenerLock) { listenedTeamId == teamId } && _currentTeam.value?.id == teamId
+        if (alreadyActive) {
+            return TeamOpResult.Success(_currentTeam.value ?: target)
+        }
+        clearMyLiveLocation()
+        clearTransientTeamState()
+        saveActiveTeamId(user.uid, teamId)
+        _currentTeam.value = target
+        attachTeamListeners(teamId)
+        return TeamOpResult.Success(target)
+    }
+
+    override suspend fun leaveTeam(): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Success(Unit)
+        if (TeamRules.validateLeave(team, user.uid) == LeaveValidationResult.CaptainMustTransferOrDisband) {
+            return TeamOpResult.Error("Transfer captaincy or disband the team before leaving")
+        }
+        return try {
+            clearMyLiveLocation()
+            if (team.captainUid == user.uid) {
+                return disbandTeam()
+            }
+            val teamRef = firestore.collection("teams").document(team.id)
+            firestore.runTransaction { tx ->
+                val snap = tx.get(teamRef)
+                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id) ?: return@runTransaction null
+                val remaining = latest.members.filterNot { it.uid == user.uid }
+                tx.update(
+                    teamRef,
+                    mapOf(
+                        "memberUids" to FieldValue.arrayRemove(user.uid),
+                        "membersJson" to json.encodeToString(remaining),
+                    ),
+                )
+                null
+            }.await()
+            removeTeamFromJoinedAndFallback(team.id, user.uid)
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to leave team")
+        }
+    }
+
+    override suspend fun disbandTeam(): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Success(Unit)
+        return try {
+            clearMyLiveLocation()
+            runCatching {
+                rtdb.getReference("teams/${team.id}/locations").removeValue().await()
+            }
+            if (team.inviteCode.isNotBlank()) {
+                runCatching {
+                    firestore.collection("inviteCodes").document(team.inviteCode).delete().await()
+                }
+            }
+            firestore.collection("teams").document(team.id).delete().await()
+            removeTeamFromJoinedAndFallback(team.id, _currentUser.value?.uid)
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to disband team")
+        }
+    }
+
+    override suspend fun transferCaptain(targetUid: String): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            val teamRef = firestore.collection("teams").document(team.id)
+            val err = firestore.runTransaction { tx ->
+                val snap = tx.get(teamRef)
+                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id)
+                    ?: return@runTransaction "Team not found"
+                if (latest.members.none { it.uid == targetUid }) return@runTransaction "Member not found"
+                val updated = latest.members.map { it.copy(isCaptain = it.uid == targetUid) }
+                tx.update(
+                    teamRef,
+                    mapOf(
+                        "captainUid" to targetUid,
+                        "membersJson" to json.encodeToString(updated),
+                    ),
+                )
+                null
+            }.await()
+            if (err != null) TeamOpResult.Error(err) else TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to transfer captaincy")
+        }
+    }
+
+    override suspend fun kickMember(targetUid: String, blacklist: Boolean): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            val teamRef = firestore.collection("teams").document(team.id)
+            firestore.runTransaction { tx ->
+                val snap = tx.get(teamRef)
+                val latest = parseTeamDoc(snap.data ?: emptyMap(), team.id) ?: return@runTransaction null
+                val remaining = latest.members.filterNot { it.uid == targetUid }
+                val updates = hashMapOf<String, Any>(
+                    "memberUids" to FieldValue.arrayRemove(targetUid),
+                    "membersJson" to json.encodeToString(remaining),
+                )
+                if (blacklist) updates["bannedUids"] = FieldValue.arrayUnion(targetUid)
+                tx.update(teamRef, updates)
+                null
+            }.await()
+            runCatching {
+                rtdb.getReference("teams/${team.id}/locations/$targetUid").removeValue().await()
+            }
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to remove member")
+        }
+    }
+
+    override suspend fun publishLiveLocation(location: LiveMemberLocation, targetTeamId: String?) {
+        val teamId = _currentTeam.value?.id ?: return
+        if (targetTeamId != null && targetTeamId != teamId) return
+        val ref = rtdb.getReference("teams/$teamId/locations/${location.uid}")
+        try {
+            ref.onDisconnect().removeValue()
+            ref.setValue(
+                mapOf(
+                    "uid" to location.uid,
+                    "displayName" to location.displayName,
+                    "colorHex" to location.colorHex,
+                    "lat" to location.lat,
+                    "lon" to location.lon,
+                    "ele" to location.ele,
+                    "headingDeg" to location.headingDeg,
+                    "speedMps" to location.speedMps,
+                    "updatedAtMs" to location.updatedAtMs,
+                ),
+            ).await()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Best-effort live location update
+        }
+    }
+
+    override suspend fun clearMyLiveLocation(targetTeamId: String?) {
+        val teamId = targetTeamId ?: _currentTeam.value?.id ?: return
+        val uid = _currentUser.value?.uid ?: return
+        runCatching {
+            rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+        }
+    }
+
+    override suspend fun publishTeamRoute(
+        route: RouteEntity,
+        setActive: Boolean,
+    ): TeamOpResult<TeamSharedRoute> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            val id = "troute_${UUID.randomUUID().toString().take(10)}"
+            val wps = runCatching { json.decodeFromString<List<RouteWaypoint>>(route.waypointsJson) }.getOrDefault(emptyList())
+            val shared = TeamSharedRoute(
+                id = id,
+                teamId = team.id,
+                title = route.title,
+                activityType = route.activityType,
+                resortId = route.resortId,
+                locationLabel = route.locationLabel,
+                waypoints = wps,
+                version = 1,
+                updatedByName = user.displayName,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            firestore.collection("teams").document(team.id)
+                .collection("routes").document(id)
+                .set(mapOf("json" to json.encodeToString(shared)))
+                .await()
+            if (setActive) setActiveTeamRoute(id)
+            TeamOpResult.Success(shared)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to publish route")
+        }
+    }
+
+    override suspend fun bumpTeamRouteVersion(
+        routeId: String,
+        updatedWaypoints: List<RouteWaypoint>,
+        newTitle: String?,
+    ): TeamOpResult<TeamSharedRoute> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        val current = _teamRoutes.value.firstOrNull { it.id == routeId }
+            ?: return TeamOpResult.Error("Route not found")
+        return try {
+            val updated = current.copy(
+                title = newTitle?.trim()?.takeIf { it.isNotBlank() } ?: current.title,
+                waypoints = updatedWaypoints,
+                version = current.version + 1,
+                updatedByName = user.displayName,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            firestore.collection("teams").document(team.id)
+                .collection("routes").document(routeId)
+                .set(mapOf("json" to json.encodeToString(updated)))
+                .await()
+            TeamOpResult.Success(updated)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to update route")
+        }
+    }
+
+    override suspend fun setActiveTeamRoute(routeId: String?): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            firestore.collection("teams").document(team.id)
+                .update("activeRouteId", routeId)
+                .await()
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to set active route")
+        }
+    }
+
+    override suspend fun deleteTeamRoute(routeId: String): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            firestore.collection("teams").document(team.id)
+                .collection("routes").document(routeId)
+                .delete()
+                .await()
+            if (team.activeRouteId == routeId) {
+                runCatching {
+                    firestore.collection("teams").document(team.id)
+                        .update("activeRouteId", null)
+                        .await()
+                }
+            }
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to delete route")
+        }
+    }
+
+    override suspend fun startGroupSession(
+        title: String,
+        activityType: String,
+        resortId: String?,
+    ): TeamOpResult<GroupRecordingSession> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            proxyBuffer.clear()
+            lastProxyTimestampByUid.clear()
+            val id = "gsess_${UUID.randomUUID().toString().take(10)}"
+            val session = GroupRecordingSession(
+                id = id,
+                teamId = team.id,
+                title = title.trim().ifBlank { "Group Ride" },
+                activityType = activityType,
+                resortId = resortId,
+                status = "active",
+                startedByUid = user.uid,
+                startedAtMs = System.currentTimeMillis(),
+                consentedUids = listOf(user.uid),
+            )
+            firestore.collection("teams").document(team.id)
+                .collection("sessions").document(id)
+                .set(mapOf("json" to json.encodeToString(session), "consentedUids" to listOf(user.uid)))
+                .await()
+            firestore.collection("teams").document(team.id)
+                .update("activeSessionId", id)
+                .await()
+            TeamOpResult.Success(session)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to start group recording")
+        }
+    }
+
+    override suspend fun setGroupSessionConsent(sessionId: String, optIn: Boolean): TeamOpResult<Unit> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            val op = if (optIn) FieldValue.arrayUnion(user.uid) else FieldValue.arrayRemove(user.uid)
+            firestore.collection("teams").document(team.id)
+                .collection("sessions").document(sessionId)
+                .update("consentedUids", op)
+                .await()
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to update consent")
+        }
+    }
+
+    override fun bufferCaptainProxyPoint(uid: String, point: RawTrackPoint) {
+        val sess = _activeSession.value ?: return
+        if (!sess.consentedUids.contains(uid)) return
+        proxyBuffer.computeIfAbsent(uid) { CopyOnWriteArrayList() }.add(point)
+    }
+
+    override suspend fun stopAndMergeGroupSession(
+        myLocalTrackPoints: List<RawTrackPoint>?,
+    ): TeamOpResult<GroupRecordingSession> {
+        val user = _currentUser.value ?: return TeamOpResult.Error("Not signed in")
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        val sess = _activeSession.value ?: return TeamOpResult.Error("No active session")
+        return try {
+            // Upload own 1s GPX to Firebase Storage if consented (best-effort so Spark plans without Blaze still merge)
+            if (sess.consentedUids.contains(user.uid) && !myLocalTrackPoints.isNullOrEmpty()) {
+                val gpx = TeamTrackMerger.exportSingleTrackGpx(sess.title, user.displayName, myLocalTrackPoints)
+                runCatching {
+                    storage.reference
+                        .child("teams/${team.id}/sessions/${sess.id}/${user.uid}.gpx")
+                        .putBytes(gpx.toByteArray(Charsets.UTF_8))
+                        .await()
+                }
+            }
+            val consented = team.members.filter { sess.consentedUids.contains(it.uid) }
+            val hiMap = mutableMapOf<String, List<RawTrackPoint>>()
+            for (member in consented) {
+                if (member.uid == user.uid && !myLocalTrackPoints.isNullOrEmpty()) {
+                    hiMap[member.uid] = myLocalTrackPoints
+                } else {
+                    runCatching {
+                        val bytes = storage.reference
+                            .child("teams/${team.id}/sessions/${sess.id}/${member.uid}.gpx")
+                            .getBytes(15L * 1024 * 1024)
+                            .await()
+                        val parsed = TrackFileImporter.parseGpx(ByteArrayInputStream(bytes))
+                        if (parsed.points.isNotEmpty()) {
+                            hiMap[member.uid] = parsed.points.map { pt ->
+                                RawTrackPoint(pt.timestampMs, pt.lat, pt.lon, pt.rawEleM ?: 0.0)
+                            }
+                        }
+                    }
+                }
+            }
+            val proxySnapshot = proxyBuffer.mapValues { it.value.toList() }
+            val merged = TeamTrackMerger.buildMergedRecording(
+                sessionId = sess.id,
+                title = sess.title,
+                activityType = sess.activityType,
+                resortId = sess.resortId,
+                consentedMembers = consented,
+                highFreqByUid = hiMap,
+                proxyByUid = proxySnapshot,
+            )
+            // Cache locally so completed sessions immediately support Multi-Skier Replay & Share GPX
+            writeLocalSessionArtifacts(team.id, sess.id, merged.mergedGpx, merged.multiReplayJson)
+
+            // Store compact replay JSON in Firestore when comfortably below 1 MB limit; always upload full files to Storage
+            val inlineReplay = if (merged.multiReplayJson.length <= 350_000) merged.multiReplayJson else ""
+            val inlineGpx = if (merged.mergedGpx.length <= 350_000 && inlineReplay.length + merged.mergedGpx.length <= 500_000) {
+                merged.mergedGpx
+            } else {
+                ""
+            }
+            val completed = sess.copy(
+                status = "completed",
+                endedAtMs = System.currentTimeMillis(),
+                memberSummaries = merged.summaries.map { it.copy(gpxContent = "") },
+                mergedGpx = inlineGpx,
+                multiReplayJson = inlineReplay,
+            )
+            runCatching {
+                storage.reference
+                    .child("teams/${team.id}/sessions/${sess.id}/merged.gpx")
+                    .putBytes(merged.mergedGpx.toByteArray(Charsets.UTF_8))
+                    .await()
+            }
+            runCatching {
+                storage.reference
+                    .child("teams/${team.id}/sessions/${sess.id}/multi_replay.json")
+                    .putBytes(merged.multiReplayJson.toByteArray(Charsets.UTF_8))
+                    .await()
+            }
+            firestore.collection("teams").document(team.id)
+                .collection("sessions").document(sess.id)
+                .set(mapOf("json" to json.encodeToString(completed), "consentedUids" to completed.consentedUids))
+                .await()
+            firestore.collection("teams").document(team.id)
+                .update("activeSessionId", null)
+                .await()
+            TeamOpResult.Success(completed.copy(mergedGpx = merged.mergedGpx, multiReplayJson = merged.multiReplayJson))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to merge group session")
+        }
+    }
+
+    override suspend fun deleteCompletedSession(sessionId: String): TeamOpResult<Unit> {
+        val team = _currentTeam.value ?: return TeamOpResult.Error("Not in a team")
+        return try {
+            firestore.collection("teams").document(team.id)
+                .collection("sessions").document(sessionId)
+                .delete()
+                .await()
+            sessionCacheDir(team.id, sessionId).deleteRecursively()
+            TeamOpResult.Success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            TeamOpResult.Error(e.message ?: "Failed to delete session")
+        }
+    }
+
+    private fun sessionCacheDir(teamId: String, sessionId: String): File =
+        File(appContext.filesDir, "team_sessions/$teamId/$sessionId")
+
+    private fun writeLocalSessionArtifacts(teamId: String, sessionId: String, mergedGpx: String, multiReplayJson: String) {
+        runCatching {
+            val dir = sessionCacheDir(teamId, sessionId).apply { mkdirs() }
+            if (mergedGpx.isNotBlank()) File(dir, "merged.gpx").writeText(mergedGpx, Charsets.UTF_8)
+            if (multiReplayJson.isNotBlank()) File(dir, "multi_replay.json").writeText(multiReplayJson, Charsets.UTF_8)
+        }
+    }
+
+    private fun hydrateSessionFromLocalCache(session: GroupRecordingSession): GroupRecordingSession {
+        if (session.mergedGpx.isNotBlank() && session.multiReplayJson.isNotBlank()) return session
+        val dir = sessionCacheDir(session.teamId, session.id)
+        val cachedGpx = if (session.mergedGpx.isBlank()) {
+            runCatching { File(dir, "merged.gpx").takeIf { it.isFile }?.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        } else session.mergedGpx
+        val cachedReplay = if (session.multiReplayJson.isBlank()) {
+            runCatching { File(dir, "multi_replay.json").takeIf { it.isFile }?.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        } else session.multiReplayJson
+        return session.copy(mergedGpx = cachedGpx, multiReplayJson = cachedReplay)
+    }
+
+    private fun fetchMissingSessionArtifactsAsync(session: GroupRecordingSession) {
+        if (session.mergedGpx.isNotBlank() && session.multiReplayJson.isNotBlank()) return
+        val key = "${session.teamId}/${session.id}"
+        if (!artifactFetchInFlight.add(key)) return
+        backendScope.launch {
+            try {
+                var gpx = session.mergedGpx
+                var replay = session.multiReplayJson
+                if (gpx.isBlank()) {
+                    gpx = runCatching {
+                        storage.reference
+                            .child("teams/${session.teamId}/sessions/${session.id}/merged.gpx")
+                            .getBytes(15L * 1024 * 1024)
+                            .await()
+                            .toString(Charsets.UTF_8)
+                    }.getOrDefault("")
+                }
+                if (replay.isBlank()) {
+                    replay = runCatching {
+                        storage.reference
+                            .child("teams/${session.teamId}/sessions/${session.id}/multi_replay.json")
+                            .getBytes(15L * 1024 * 1024)
+                            .await()
+                            .toString(Charsets.UTF_8)
+                    }.getOrDefault("")
+                }
+                if (gpx.isNotBlank() || replay.isNotBlank()) {
+                    writeLocalSessionArtifacts(session.teamId, session.id, gpx, replay)
+                    val currentListened = synchronized(listenerLock) { listenedTeamId }
+                    if (isDestroyed || currentListened != session.teamId) return@launch
+                    _completedSessions.update { list ->
+                        list.map { cur ->
+                            if (cur.id == session.id) {
+                                cur.copy(
+                                    mergedGpx = cur.mergedGpx.ifBlank { gpx },
+                                    multiReplayJson = cur.multiReplayJson.ifBlank { replay },
+                                )
+                            } else cur
+                        }
+                    }
+                }
+            } finally {
+                artifactFetchInFlight.remove(key)
+            }
+        }
+    }
+
+    private fun attachTeamListeners(teamId: String) {
+        synchronized(listenerLock) {
+            val activeUid = _currentUser.value?.uid
+            if (isDestroyed || activeUid == null || auth.currentUser?.uid != activeUid) return
+            if (listenedTeamId == teamId) return
+            detachTeamListenersLocked()
+            listenedTeamId = teamId
+
+            teamListener = firestore.collection("teams").document(teamId)
+                .addSnapshotListener { snap, error ->
+                    if (isDestroyed || synchronized(listenerLock) { listenedTeamId != teamId }) return@addSnapshotListener
+                    if (error != null) {
+                        if (error.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                            return@addSnapshotListener
+                        }
+                        val myUid = _currentUser.value?.uid
+                        myUid?.let { uid ->
+                            backendScope.launch {
+                                runCatching {
+                                    rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                }
+                            }
+                        }
+                        detachTeamListeners()
+                        removeTeamFromJoinedAndFallback(teamId, myUid)
+                        return@addSnapshotListener
+                    }
+                    if (snap == null) return@addSnapshotListener
+                    val parsed = if (snap.exists()) {
+                        parseTeamDoc(snap.data ?: emptyMap(), teamId)
+                    } else {
+                        null
+                    }
+                    val myUid = _currentUser.value?.uid
+                    val stillMember = parsed != null && (myUid == null || parsed.members.any { it.uid == myUid })
+                    if (!stillMember) {
+                        myUid?.let { uid ->
+                            backendScope.launch {
+                                runCatching {
+                                    rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                }
+                            }
+                        }
+                        detachTeamListeners()
+                        removeTeamFromJoinedAndFallback(teamId, myUid)
+                        return@addSnapshotListener
+                    }
+                    upsertJoinedTeam(parsed!!)
+                    _currentTeam.value = parsed
+                }
+
+            routesListener = firestore.collection("teams").document(teamId).collection("routes")
+                .addSnapshotListener { snap, _ ->
+                    if (isDestroyed || synchronized(listenerLock) { listenedTeamId != teamId }) return@addSnapshotListener
+                    if (snap == null) return@addSnapshotListener
+                    _teamRoutes.value = snap.documents.mapNotNull { doc ->
+                        doc.getString("json")?.let {
+                            runCatching { json.decodeFromString<TeamSharedRoute>(it) }.getOrNull()
+                        }
+                    }.sortedByDescending { it.updatedAtMs }
+                }
+
+            sessionsListener = firestore.collection("teams").document(teamId).collection("sessions")
+                .addSnapshotListener { snap, _ ->
+                    if (snap == null) return@addSnapshotListener
+                    val docs = snap.documents.mapNotNull { doc ->
+                        val raw = doc.getString("json") ?: return@mapNotNull null
+                        @Suppress("UNCHECKED_CAST")
+                        val consentedOverride = doc.get("consentedUids") as? List<String>
+                        raw to consentedOverride
+                    }
+                    backendScope.launch {
+                        val all = docs.mapNotNull { (raw, consentedOverride) ->
+                            runCatching {
+                                val parsed = json.decodeFromString<GroupRecordingSession>(raw)
+                                parsed.copy(consentedUids = consentedOverride ?: parsed.consentedUids)
+                            }.getOrNull()
+                        }
+                        val currentListened = synchronized(listenerLock) { listenedTeamId }
+                        if (isDestroyed || currentListened != teamId) return@launch
+                        _activeSession.value = all.firstOrNull { it.status == "active" }
+                        val completed = all
+                            .filter { it.status == "completed" }
+                            .sortedByDescending { it.endedAtMs ?: 0L }
+                            .map { hydrateSessionFromLocalCache(it) }
+                        _completedSessions.value = completed
+                        completed.forEach { fetchMissingSessionArtifactsAsync(it) }
+                    }
+                }
+
+            val locRef = rtdb.getReference("teams/$teamId/locations")
+            locationsListener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    if (isDestroyed || synchronized(listenerLock) { listenedTeamId != teamId }) return
+                    val list = ArrayList<LiveMemberLocation>()
+                    val activeSess = _activeSession.value
+                    val currentTeam = _currentTeam.value
+                    val memberUids = currentTeam?.members?.mapTo(HashSet()) { it.uid }
+                    val myUid = _currentUser.value?.uid
+                    val isProxyCollector = activeSess != null && myUid != null &&
+                        (currentTeam?.captainUid == myUid || activeSess.startedByUid == myUid)
+
+                    for (child in snapshot.children) {
+                        val lat = child.child("lat").getValue(Double::class.java) ?: continue
+                        val lon = child.child("lon").getValue(Double::class.java) ?: continue
+                        if (!lat.isFinite() || !lon.isFinite()) continue
+                        val uid = child.child("uid").getValue(String::class.java) ?: child.key ?: continue
+                        if (memberUids != null && uid !in memberUids) continue
+                        val name = child.child("displayName").getValue(String::class.java) ?: "Member"
+                        val color = child.child("colorHex").getValue(String::class.java) ?: "#7c3aed"
+                        val ele = child.child("ele").getValue(Double::class.java)?.takeIf { it.isFinite() }
+                        val heading = child.child("headingDeg").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
+                        val speed = child.child("speedMps").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
+                        val updated = child.child("updatedAtMs").getValue(Long::class.java) ?: 0L
+                        list.add(LiveMemberLocation(uid, name, color, lat, lon, ele, heading, speed, updated))
+
+                        if (isProxyCollector && updated > 0L) {
+                            val prevTs = lastProxyTimestampByUid.put(uid, updated)
+                            if (prevTs != updated) {
+                                bufferCaptainProxyPoint(uid, RawTrackPoint(updated, lat, lon, ele ?: 0.0))
+                            }
+                        }
+                    }
+                    _liveLocations.value = list
+                }
+
+                override fun onCancelled(error: DatabaseError) = Unit
+            }.also { locRef.addValueEventListener(it) }
+        }
+    }
+
+    private fun detachTeamListeners() {
+        synchronized(listenerLock) {
+            detachTeamListenersLocked()
+        }
+    }
+
+    private fun detachTeamListenersLocked() {
+        teamListener?.remove(); teamListener = null
+        routesListener?.remove(); routesListener = null
+        sessionsListener?.remove(); sessionsListener = null
+        val oldId = listenedTeamId
+        val oldLoc = locationsListener
+        if (oldId != null && oldLoc != null) {
+            rtdb.getReference("teams/$oldId/locations").removeEventListener(oldLoc)
+        }
+        locationsListener = null
+        listenedTeamId = null
+        proxyBuffer.clear()
+        lastProxyTimestampByUid.clear()
+    }
+
+    private fun parseTeamDoc(data: Map<String, Any>, teamId: String): TeamInfo? {
+        val name = data["name"] as? String ?: return null
+        val code = data["inviteCode"] as? String ?: ""
+        val captainUid = data["captainUid"] as? String ?: ""
+        val membersJson = data["membersJson"] as? String ?: "[]"
+        val members = runCatching { json.decodeFromString<List<TeamMember>>(membersJson) }.getOrDefault(emptyList())
+        @Suppress("UNCHECKED_CAST")
+        val banned = (data["bannedUids"] as? List<String>) ?: emptyList()
+        return TeamInfo(
+            id = teamId,
+            name = name,
+            inviteCode = code,
+            captainUid = captainUid,
+            members = members,
+            bannedUids = banned,
+            activeRouteId = data["activeRouteId"] as? String,
+            activeSessionId = data["activeSessionId"] as? String,
+            createdAtMs = (data["createdAtMs"] as? Long) ?: 0L,
+        )
+    }
+
+    override fun destroy() {
+        isDestroyed = true
+        synchronized(listenerLock) {
+            membershipsListener?.remove(); membershipsListener = null
+            detachTeamListenersLocked()
+        }
+        backendScope.cancel()
+    }
+}

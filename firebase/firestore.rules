@@ -1,0 +1,94 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function teamDoc(teamId) {
+      return get(/databases/$(database)/documents/teams/$(teamId)).data;
+    }
+
+    function isMember(teamId) {
+      return isSignedIn() && (request.auth.uid in teamDoc(teamId).memberUids);
+    }
+
+    function isCaptain(teamId) {
+      return isSignedIn() && teamDoc(teamId).captainUid == request.auth.uid;
+    }
+
+    // Public lookup only for 6-character invite codes -> teamId
+    match /inviteCodes/{code} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.teamId is string
+        && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.captainUid == request.auth.uid;
+      allow delete: if isSignedIn() && isCaptain(resource.data.teamId);
+    }
+
+    match /teams/{teamId} {
+      allow get: if isSignedIn() && !(request.auth.uid in resource.data.bannedUids);
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+      allow create: if isSignedIn()
+        && request.resource.data.captainUid == request.auth.uid
+        && request.resource.data.memberUids.size() == 1
+        && request.resource.data.memberUids[0] == request.auth.uid;
+      allow update: if isSignedIn()
+        && request.resource.data.memberUids.size() <= 20
+        && (
+          // Captain can update anything (transfer captaincy, kick, blacklist, active route/session)
+          resource.data.captainUid == request.auth.uid ||
+          // Non-banned user joining themselves when under cap
+          (
+            !(request.auth.uid in resource.data.bannedUids)
+            && !(request.auth.uid in resource.data.memberUids)
+            && request.auth.uid in request.resource.data.memberUids
+            && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
+            && request.resource.data.captainUid == resource.data.captainUid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'membersJson'])
+          ) ||
+          // Non-captain member leaving themselves
+          (
+            request.auth.uid in resource.data.memberUids
+            && resource.data.captainUid != request.auth.uid
+            && !(request.auth.uid in request.resource.data.memberUids)
+            && request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1
+            && request.resource.data.captainUid == resource.data.captainUid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'membersJson'])
+          )
+        );
+      allow delete: if isSignedIn() && resource.data.captainUid == request.auth.uid;
+
+      // Team Routes: members read; only captain creates/updates/deletes (Spec §7)
+      match /routes/{routeId} {
+        allow read: if isMember(teamId);
+        allow write: if isCaptain(teamId);
+      }
+
+      // Group Recording Sessions: members read & toggle own consent; captain starts/stops/merges (Spec §9)
+      match /sessions/{sessionId} {
+        allow read: if isMember(teamId);
+        allow create, delete: if isCaptain(teamId);
+        allow update: if isCaptain(teamId) || (
+          isMember(teamId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['consentedUids'])
+          && (
+            (
+              !(request.auth.uid in resource.data.consentedUids)
+              && request.auth.uid in request.resource.data.consentedUids
+              && request.resource.data.consentedUids.size() == resource.data.consentedUids.size() + 1
+              && request.resource.data.consentedUids.hasAll(resource.data.consentedUids)
+            ) ||
+            (
+              request.auth.uid in resource.data.consentedUids
+              && !(request.auth.uid in request.resource.data.consentedUids)
+              && request.resource.data.consentedUids.size() == resource.data.consentedUids.size() - 1
+              && resource.data.consentedUids.hasAll(request.resource.data.consentedUids)
+            )
+          )
+        );
+      }
+    }
+  }
+}

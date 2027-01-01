@@ -1,0 +1,151 @@
+package app.skiresort3d
+
+import app.skiresort3d.data.ble.RopeAlertEvent
+import app.skiresort3d.data.ble.RopeDirection
+import app.skiresort3d.data.ble.RopeDistanceBand
+import app.skiresort3d.data.ble.SafetyRopePacket
+import app.skiresort3d.data.ble.SafetyRopeStateMachine
+import app.skiresort3d.data.team.TeamQrHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SafetyRopeTest {
+
+    @Test
+    fun packetEncodesExactly24BytesAndRoundTrips() {
+        val hash = SafetyRopePacket.computeTeamHash("ROPE26")
+        val pkt = SafetyRopePacket(
+            teamHash = hash,
+            memberSlot = 3,
+            seq = 42,
+            ttl = 2,
+            isCaptain = false,
+            sosAlert = true,
+            waitForMe = true,
+            hasGps = true,
+            lat = 42.862123,
+            lon = 140.687456,
+            eleM = 1125,
+            ageSec = 17,
+            batteryPct = 68,
+        )
+        val encoded = pkt.encode()
+        assertEquals(24, encoded.size)
+
+        val decoded = SafetyRopePacket.decode(encoded)
+        assertNotNull(decoded)
+        assertEquals(hash, decoded!!.teamHash)
+        assertEquals(3, decoded.memberSlot)
+        assertEquals(42, decoded.seq)
+        assertEquals(2, decoded.ttl)
+        assertEquals(false, decoded.isCaptain)
+        assertEquals(true, decoded.sosAlert)
+        assertEquals(true, decoded.waitForMe)
+        assertEquals(true, decoded.hasGps)
+        assertEquals(42.862123, decoded.lat, 1e-6)
+        assertEquals(140.687456, decoded.lon, 1e-6)
+        assertEquals(1125, decoded.eleM)
+        assertEquals(17, decoded.ageSec)
+        assertEquals(68, decoded.batteryPct)
+
+        // Corrupt a byte -> CRC8 must reject
+        val corrupted = encoded.copyOf()
+        corrupted[10] = (corrupted[10].toInt() xor 0xFF).toByte()
+        assertNull(SafetyRopePacket.decode(corrupted))
+        assertNull(SafetyRopePacket.decode(byteArrayOf(1, 2, 3)))
+    }
+
+    @Test
+    fun stateMachineDetectsNeighborLostCooldownAndRecovery() {
+        val sm = SafetyRopeStateMachine(
+            teamCode = "ROPE99",
+            mySlot = 1,
+            myName = "Yuki",
+            timeoutSec = 30,
+            alertCooldownSec = 20,
+        )
+        val hash = SafetyRopePacket.computeTeamHash("ROPE99")
+
+        // Front neighbor (#0) and back neighbor (#2) check in at t=0
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 1, ttl = 2, true, false, false, true, 42.860, 140.685, 1000, 0, 80),
+            rssi = -60,
+            nowMs = 1_000L,
+        )
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 2, seq = 1, ttl = 2, false, false, false, true, 42.863, 140.689, 1020, 0, 75),
+            rssi = -75,
+            nowMs = 1_000L,
+        )
+        assertEquals(0, sm.prevNeighborSlot())
+        assertEquals(2, sm.nextNeighborSlot())
+        assertEquals(RopeDistanceBand.NEAR, sm.peerForSlot(0)?.distanceBand)
+        assertEquals(RopeDistanceBand.MID, sm.peerForSlot(2)?.distanceBand)
+
+        // Not lost yet at t=25s
+        assertTrue(sm.evaluateTick(26_000L).isEmpty())
+
+        // Both lost at t=31s
+        val lostEvents = sm.evaluateTick(32_000L).filterIsInstance<RopeAlertEvent.NeighborLost>()
+        assertEquals(2, lostEvents.size)
+        assertTrue(lostEvents.any { it.slot == 0 && it.direction == RopeDirection.FRONT })
+        assertTrue(lostEvents.any { it.slot == 2 && it.direction == RopeDirection.BACK })
+
+        // Cooldown prevents spamming at t=36s
+        assertTrue(sm.evaluateTick(37_000L).isEmpty())
+
+        // Neighbor #0 recovers with new seq
+        val recEvents = sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 2, ttl = 2, true, false, false, true, 42.861, 140.686, 1005, 0, 79),
+            rssi = -62,
+            nowMs = 38_000L,
+        )
+        assertTrue(recEvents.any { it is RopeAlertEvent.NeighborRecovered && it.slot == 0 })
+    }
+
+    @Test
+    fun relayQueueDecrementsTtlDeduplicatesAndExportsLiveLocations() {
+        val sm = SafetyRopeStateMachine(teamCode = "MESH1", mySlot = 2, myName = "Kenji")
+        val hash = SafetyRopePacket.computeTeamHash("MESH1")
+
+        // Wrong team hash ignored
+        val foreign = SafetyRopePacket(SafetyRopePacket.computeTeamHash("OTHER"), 0, 1, 2, true, false, false, true, 42.0, 140.0)
+        assertTrue(sm.onPacketReceived(foreign, -55, 1_000L).isEmpty())
+        assertEquals(0, sm.pendingRelayCount())
+
+        // Valid packet with waitForMe & SOS triggers immediate events and queues relay
+        val pkt = SafetyRopePacket(hash, 0, seq = 7, ttl = 3, true, sosAlert = true, waitForMe = true, hasGps = true, 42.862, 140.687, 1100, 5, 55)
+        val events = sm.onPacketReceived(pkt, -70, 10_000L)
+        assertTrue(events.any { it is RopeAlertEvent.WaitForMe })
+        assertTrue(events.any { it is RopeAlertEvent.PeerSos })
+        assertEquals(1, sm.pendingRelayCount())
+        val relayed = sm.drainNextRelayPacket()
+        assertNotNull(relayed)
+        assertEquals(2, relayed!!.ttl)
+
+        // Duplicate seq ignored
+        assertTrue(sm.onPacketReceived(pkt, -65, 11_000L).isEmpty())
+        assertEquals(0, sm.pendingRelayCount())
+
+        // Offline 3D overlay conversion
+        val live = sm.toLiveMemberLocations()
+        assertEquals(1, live.size)
+        assertEquals(42.862, live[0].lat, 1e-6)
+        assertEquals(5_000L, live[0].updatedAtMs)
+        assertTrue(live[0].displayName.contains("SOS"))
+    }
+
+    @Test
+    fun ropeQrInviteRoundTrips() {
+        val uri = TeamQrHelper.encodeRopeInvite("rope26", 3, "Niseko Tree Run")
+        val parsed = TeamQrHelper.parseRopeInvite(uri)
+        assertNotNull(parsed)
+        assertEquals("ROPE26", parsed!!.code)
+        assertEquals(3, parsed.slot)
+        assertEquals("Niseko Tree Run", parsed.teamName)
+        assertNull(TeamQrHelper.parseRopeInvite("skiresort3d://join/DEMO26"))
+    }
+}
