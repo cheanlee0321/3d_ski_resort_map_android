@@ -34,6 +34,9 @@ private class FakeRouteDao : RouteDao {
     override fun observeAllRoutes(): Flow<List<RouteEntity>> =
         items.map { list -> list.sortedByDescending { it.updatedAtMs } }
 
+    override suspend fun getAllRoutes(): List<RouteEntity> =
+        items.value.sortedByDescending { it.updatedAtMs }
+
     override fun observeRoutesForResort(resortId: String): Flow<List<RouteEntity>> =
         items.map { list -> list.filter { it.resortId == resortId }.sortedByDescending { it.updatedAtMs } }
 
@@ -44,8 +47,66 @@ private class FakeRouteDao : RouteDao {
         items.value = items.value.filterNot { it.id == route.id } + route
     }
 
+    override suspend fun updateRouteMeta(
+        routeId: String,
+        title: String,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+        notes: String?,
+        updatedAtMs: Long,
+    ) {
+        items.value = items.value.map {
+            if (it.id == routeId) {
+                it.copy(
+                    title = title,
+                    category = category,
+                    resortId = resortId,
+                    regionName = regionName,
+                    locationLabel = locationLabel,
+                    notes = notes,
+                    updatedAtMs = updatedAtMs,
+                )
+            } else {
+                it
+            }
+        }
+    }
+
+    override suspend fun setRouteStarred(routeId: String, isStarred: Boolean) {
+        items.value = items.value.map { if (it.id == routeId) it.copy(isStarred = isStarred) else it }
+    }
+
+    override suspend fun batchUpdateRoutesOrganization(
+        routeIds: List<String>,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+    ) {
+        val idSet = routeIds.toSet()
+        items.value = items.value.map {
+            if (it.id in idSet) {
+                it.copy(
+                    category = category,
+                    resortId = resortId,
+                    regionName = regionName,
+                    locationLabel = locationLabel,
+                )
+            } else {
+                it
+            }
+        }
+    }
+
     override suspend fun deleteRoute(routeId: String) {
         items.value = items.value.filterNot { it.id == routeId }
+    }
+
+    override suspend fun deleteRoutes(routeIds: List<String>) {
+        val idSet = routeIds.toSet()
+        items.value = items.value.filterNot { it.id in idSet }
     }
 }
 

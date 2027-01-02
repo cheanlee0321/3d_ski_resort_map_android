@@ -153,4 +153,72 @@ class SafetyRopeTest {
         assertEquals("Niseko Tree Run", parsed.teamName)
         assertNull(TeamQrHelper.parseRopeInvite("skiresort3d://join/DEMO26"))
     }
+
+    @Test
+    fun stateMachineRejectsOutOfOrderPacketsAndHandles8BitSeqWraparound() {
+        val sm = SafetyRopeStateMachine(teamCode = "WRAP26", mySlot = 2, myName = "Kenji")
+        val hash = SafetyRopePacket.computeTeamHash("WRAP26")
+
+        // Initial seq = 10
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 10, ttl = 2, true, sosAlert = false, waitForMe = false, hasGps = true, 42.860, 140.680, 1000, 0, 80),
+            rssi = -65,
+            nowMs = 1_000L,
+        )
+        sm.drainNextRelayPacket()
+
+        // Stale/out-of-order seq = 9 within 10s must be ignored without overwriting lat/lon or re-relaying
+        val staleEvents = sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 9, ttl = 2, true, sosAlert = true, waitForMe = true, hasGps = true, 40.000, 139.000, 500, 0, 20),
+            rssi = -90,
+            nowMs = 2_000L,
+        )
+        assertTrue(staleEvents.isEmpty())
+        assertEquals(0, sm.pendingRelayCount())
+        assertEquals(42.860, sm.peerForSlot(0)!!.lat!!, 1e-6)
+        assertEquals(-65, sm.peerForSlot(0)!!.lastRssi)
+
+        // Advance to seq = 255 -> seq = 0 -> seq = 1 (8-bit wrap-around: delta = 1) must be accepted
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 255, ttl = 2, true, false, false, true, 42.861, 140.681, 1010, 0, 79),
+            rssi = -66,
+            nowMs = 15_000L, // > 10s gap resets seq window to 255
+        )
+        sm.drainNextRelayPacket()
+
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 0, ttl = 2, true, false, false, true, 42.862, 140.682, 1020, 0, 78),
+            rssi = -64,
+            nowMs = 16_000L,
+        )
+        assertEquals(1, sm.pendingRelayCount())
+        assertEquals(42.862, sm.peerForSlot(0)!!.lat!!, 1e-6)
+        sm.drainNextRelayPacket()
+
+        // Now at seq = 0, a delayed seq = 255 (delta = 255 >= 128) must be rejected
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 255, ttl = 2, true, false, false, true, 41.000, 140.000, 900, 0, 50),
+            rssi = -85,
+            nowMs = 17_000L,
+        )
+        assertEquals(0, sm.pendingRelayCount())
+        assertEquals(42.862, sm.peerForSlot(0)!!.lat!!, 1e-6)
+
+        // Boundary check: from seq = 0, delta = 128 is rejected, delta = 127 is accepted
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 128, ttl = 2, true, false, false, true, 41.500, 140.500, 950, 0, 60),
+            rssi = -70,
+            nowMs = 18_000L,
+        )
+        assertEquals(0, sm.pendingRelayCount())
+        assertEquals(42.862, sm.peerForSlot(0)!!.lat!!, 1e-6)
+
+        sm.onPacketReceived(
+            SafetyRopePacket(hash, 0, seq = 127, ttl = 2, true, false, false, true, 42.865, 140.685, 1050, 0, 77),
+            rssi = -63,
+            nowMs = 19_000L,
+        )
+        assertEquals(1, sm.pendingRelayCount())
+        assertEquals(42.865, sm.peerForSlot(0)!!.lat!!, 1e-6)
+    }
 }

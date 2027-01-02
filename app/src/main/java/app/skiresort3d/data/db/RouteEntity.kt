@@ -2,6 +2,7 @@ package app.skiresort3d.data.db
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import app.skiresort3d.data.model.RecordCategory
 
 @Entity(tableName = "routes")
 data class RouteEntity(
@@ -17,4 +18,8 @@ data class RouteEntity(
     val estimatedDurationSec: Long = 0L,
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    val category: String = if (!resortId.isNullOrBlank()) RecordCategory.RESORT_3D else RecordCategory.EXPLORE,
+    val regionName: String? = null,
+    val notes: String? = null,
+    val isStarred: Boolean = false,
 )

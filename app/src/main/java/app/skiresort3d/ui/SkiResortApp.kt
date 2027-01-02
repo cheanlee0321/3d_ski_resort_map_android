@@ -56,6 +56,8 @@ import app.skiresort3d.BuildConfig
 import app.skiresort3d.data.db.RouteEntity
 import app.skiresort3d.data.geo.DemElevationSampler
 import app.skiresort3d.data.geo.GeoUtils
+import app.skiresort3d.data.model.RecordCategory
+import app.skiresort3d.data.model.RecordOrganizer
 import app.skiresort3d.data.model.ResortItem
 import app.skiresort3d.ui.ar.ArPeakFinderScreen
 import app.skiresort3d.ui.explore.ExploreScreen
@@ -249,7 +251,8 @@ fun SkiResortApp(
             webViewPool.setNavigationRoute(null, null)
         } else {
             val navJson = navigationViewModel.buildNavOverlayJson(navState)
-            val useThreeJs = route.activityType == "ski" && navigationViewModel.isBundledResort(route.resortId)
+            val useThreeJs = RecordOrganizer.effectiveCategory(route) == RecordCategory.RESORT_3D &&
+                navigationViewModel.isBundledResort(route.resortId)
             webViewPool.setNavigationRoute(if (useThreeJs) WebSlot.RESORT else WebSlot.EXPLORE, navJson)
         }
     }
@@ -296,6 +299,26 @@ fun SkiResortApp(
                 snackbarHostState.showSnackbar(strings.importFailedToast)
                 recordsViewModel.consumeToast()
             }
+            is RecordsToastEvent.BatchUpdated -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.batchUpdatedToast(evt.count))
+                recordsViewModel.consumeToast()
+            }
+            is RecordsToastEvent.BatchDeleted -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.batchDeletedToast(evt.count))
+                recordsViewModel.consumeToast()
+            }
+            is RecordsToastEvent.ZipExported -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.zipExportedToast(evt.count))
+                recordsViewModel.consumeToast()
+            }
+            RecordsToastEvent.ZipExportFailed -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.zipExportFailedToast)
+                recordsViewModel.consumeToast()
+            }
+            is RecordsToastEvent.AutoClassified -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.autoClassifiedToast(evt.count))
+                recordsViewModel.consumeToast()
+            }
             null -> Unit
         }
     }
@@ -320,6 +343,22 @@ fun SkiResortApp(
             }
             RoutesToastEvent.OutOfResortBounds -> {
                 snackbarHostState.showSnackbar(strings.navOutOfResortBoundsToast)
+                navigationViewModel.consumeToast()
+            }
+            is RoutesToastEvent.BatchUpdated -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.batchUpdatedToast(evt.count))
+                navigationViewModel.consumeToast()
+            }
+            is RoutesToastEvent.BatchDeleted -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.batchDeletedToast(evt.count))
+                navigationViewModel.consumeToast()
+            }
+            is RoutesToastEvent.ZipExported -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.zipExportedToast(evt.count))
+                navigationViewModel.consumeToast()
+            }
+            is RoutesToastEvent.AutoClassified -> {
+                snackbarHostState.showSnackbar(strings.recordsOrg.autoClassifiedToast(evt.count))
                 navigationViewModel.consumeToast()
             }
             null -> Unit
@@ -405,7 +444,9 @@ fun SkiResortApp(
         runWithLocationPermission {
             navigationViewModel.startNavigationAsync(route, state.settings.offRouteThresholdM) { started ->
                 if (started) {
-                    if (route.activityType == "ski" && navigationViewModel.isBundledResort(route.resortId)) {
+                    if (RecordOrganizer.effectiveCategory(route) == RecordCategory.RESORT_3D &&
+                        navigationViewModel.isBundledResort(route.resortId)
+                    ) {
                         openResort(route.resortId!!, "portal", null)
                     } else {
                         activeResort = null
@@ -551,6 +592,8 @@ fun SkiResortApp(
                 AppTab.RECORDS -> RecordsScreen(
                     tracks = tracks,
                     routes = savedRoutes,
+                    resorts = state.catalog?.resorts.orEmpty(),
+                    localeCode = localeCode,
                     activeRecording = activeRecording,
                     unfinishedTrack = unfinishedTrack,
                     defaultActivityType = if (matchedResortForDefaultMode != null) "ski" else "hike",
@@ -585,12 +628,49 @@ fun SkiResortApp(
                     onImportClick = { importTrackLauncher.launch(arrayOf("*/*")) },
                     onImportRouteClick = { importRouteLauncher.launch(arrayOf("*/*")) },
                     onOpenTrack = { t -> recordsViewModel.openTrackDetail(t.id) },
+                    onQuickReplayTrack = { t ->
+                        recordsViewModel.buildReplaySessionForTrack(t.id) { session ->
+                            if (session != null) {
+                                if (session.useThreeJs && session.resortId != null) {
+                                    openResort(session.resortId, "portal", session)
+                                } else {
+                                    exploreReplaySession = session
+                                    activeTab = AppTab.EXPLORE
+                                }
+                            }
+                        }
+                    },
+                    onToggleTrackStar = { t -> recordsViewModel.toggleTrackStar(t.id, t.isStarred) },
+                    onBatchUpdateTracks = { ids, cat, rid, reg, loc ->
+                        recordsViewModel.batchUpdateTracks(ids, cat, rid, reg, loc)
+                    },
+                    onBatchDeleteTracks = { ids -> recordsViewModel.batchDeleteTracks(ids) },
+                    onExportTracksZip = { ids -> recordsViewModel.exportTracksZip(context, ids) },
+                    onAutoClassifyTracks = { recordsViewModel.autoClassifyAllTracks() },
                     onNavigateRoute = { r ->
                         teamViewModel.onStopNavigatingTeamRoute()
                         launchNavigationForRoute(r)
                     },
                     onShareRoute = { r -> navigationViewModel.shareRouteGpx(context, r) },
                     onDeleteRoute = { r -> navigationViewModel.deleteRoute(r.id) },
+                    onEditRouteMeta = { r, meta ->
+                        navigationViewModel.updateRouteMeta(
+                            routeId = r.id,
+                            title = meta.title,
+                            category = meta.category,
+                            resortId = meta.resortId,
+                            regionName = meta.regionName,
+                            locationLabel = meta.locationLabel,
+                            notes = meta.notes,
+                        )
+                    },
+                    onToggleRouteStar = { r -> navigationViewModel.toggleRouteStar(r.id, r.isStarred) },
+                    onBatchUpdateRoutes = { ids, cat, rid, reg, loc ->
+                        navigationViewModel.batchUpdateRoutes(ids, cat, rid, reg, loc)
+                    },
+                    onBatchDeleteRoutes = { ids -> navigationViewModel.batchDeleteRoutes(ids) },
+                    onExportRoutesZip = { ids -> navigationViewModel.exportRoutesZip(context, ids) },
+                    onAutoClassifyRoutes = { navigationViewModel.autoClassifyAllRoutes() },
                     modifier = contentMod,
                 )
 
@@ -691,10 +771,23 @@ fun SkiResortApp(
         selectedDetail?.let { detail ->
             TrackDetailScreen(
                 detail = detail,
+                resorts = state.catalog?.resorts.orEmpty(),
+                localeCode = localeCode,
                 unitSystem = state.settings.unitSystem,
                 strings = strings,
                 onBack = { recordsViewModel.closeTrackDetail() },
-                onRename = { name -> recordsViewModel.renameTrack(detail.track.id, name) },
+                onUpdateMeta = { meta ->
+                    recordsViewModel.updateTrackMeta(
+                        trackId = detail.track.id,
+                        title = meta.title,
+                        category = meta.category,
+                        resortId = meta.resortId,
+                        regionName = meta.regionName,
+                        locationLabel = meta.locationLabel,
+                        notes = meta.notes,
+                    )
+                },
+                onToggleStar = { recordsViewModel.toggleTrackStar(detail.track.id, detail.track.isStarred) },
                 onSwitchMode = { mode -> recordsViewModel.switchActivityType(detail.track.id, mode) },
                 onDelete = { recordsViewModel.deleteTrack(detail.track.id) },
                 onShareGpx = { recordsViewModel.exportTrackGpx(context, detail.track.id) },

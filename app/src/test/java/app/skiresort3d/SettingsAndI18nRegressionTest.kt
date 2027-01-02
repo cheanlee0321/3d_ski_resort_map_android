@@ -74,6 +74,43 @@ class SettingsAndI18nRegressionTest {
             assertTrue(s.navOffRouteAlert("75 m").contains("75 m"))
             assertTrue(s.routeSavedToast("Ridge").contains("Ridge"))
             assertTrue(s.teamRouteUpdatedBanner(3).contains("3"))
+            assertTrue(s.ropeNextSlotBtn(4).contains("#4"))
+        }
+    }
+
+    @Test
+    fun reflectionAuditAllAppStringsAndNestedGroupsAcrossLocales() {
+        val cjkRegex = Regex("[\u4E00-\u9FFF\u3040-\u30FF]")
+
+        fun auditObject(locale: String, obj: Any, prefix: String) {
+            for (method in obj.javaClass.declaredMethods) {
+                if (!method.name.startsWith("get") || method.parameterCount != 0) continue
+                if (method.returnType == String::class.java) {
+                    val value = method.invoke(obj) as? String ?: ""
+                    assertTrue("$locale $prefix.${method.name} must not be blank", value.isNotBlank())
+                    if (locale == "en") {
+                        assertTrue(
+                            "en $prefix.${method.name} leaked CJK characters: '$value'",
+                            !cjkRegex.containsMatchIn(value),
+                        )
+                    }
+                }
+            }
+        }
+
+        for (code in listOf("zh-TW", "ja", "en")) {
+            val s = appStringsFor(code)
+            auditObject(code, s, "AppStrings")
+            auditObject(code, s.safety, "SafetyStrings")
+            auditObject(code, s.recordsOrg, "RecordsOrgStrings")
+            for (slot in 1..15) {
+                val label = s.ropeNextSlotBtn(slot)
+                assertTrue("$code ropeNextSlotBtn($slot) blank", label.isNotBlank())
+                assertTrue("$code ropeNextSlotBtn($slot) missing #$slot", label.contains("#$slot"))
+                if (code == "en") {
+                    assertTrue("en ropeNextSlotBtn($slot) leaked CJK: '$label'", !cjkRegex.containsMatchIn(label))
+                }
+            }
         }
     }
 }

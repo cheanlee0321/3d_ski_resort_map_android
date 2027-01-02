@@ -26,6 +26,8 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Hiking
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,7 +37,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.skiresort3d.data.db.TrackSegmentEntity
+import app.skiresort3d.data.model.RecordCategory
+import app.skiresort3d.data.model.RecordOrganizer
+import app.skiresort3d.data.model.ResortItem
 import app.skiresort3d.data.model.UnitSystem
 import app.skiresort3d.ui.i18n.AppStrings
 import app.skiresort3d.ui.theme.AlpineBlue
@@ -65,15 +69,23 @@ import app.skiresort3d.ui.theme.BcOrange
 import app.skiresort3d.ui.theme.OfflineGreen
 import app.skiresort3d.ui.theme.OfflineGreenBg
 import app.skiresort3d.ui.theme.OnlineBlueBg
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val DetailStarGold = Color(0xFFD97706)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TrackDetailScreen(
     detail: TrackDetailState,
+    resorts: List<ResortItem>,
+    localeCode: String,
     unitSystem: UnitSystem,
     strings: AppStrings,
     onBack: () -> Unit,
-    onRename: (String) -> Unit,
+    onUpdateMeta: (RecordMetaEditResult) -> Unit,
+    onToggleStar: () -> Unit,
     onSwitchMode: (String) -> Unit,
     onDelete: () -> Unit,
     onShareGpx: () -> Unit,
@@ -82,10 +94,26 @@ fun TrackDetailScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val org = strings.recordsOrg
     val track = detail.track
     val isSki = track.activityType == "ski"
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameText by remember(track.title) { mutableStateOf(track.title) }
+    val isResortCat = RecordOrganizer.effectiveCategory(track) == RecordCategory.RESORT_3D
+    val resortMap = remember(resorts) { resorts.associateBy { it.id } }
+    val (displayRegion, displayLocation) = remember(track, resortMap, localeCode) {
+        RecordOrganizer.resolveDisplayLocation(
+            track.resortId,
+            track.regionName,
+            track.locationLabel,
+            resortMap,
+            localeCode,
+        )
+    }
+    val placeLabel = buildPlaceLabel(displayRegion, displayLocation) ?: org.unclassifiedLocation
+    val dateStr = remember(track.startedAtMs) {
+        SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(track.startedAtMs))
+    }
+
+    var showMetaDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val elevationSeries = remember(detail.points) {
@@ -122,8 +150,15 @@ fun TrackDetailScreen(
                 )
             },
             actions = {
-                IconButton(onClick = { showRenameDialog = true }) {
-                    Icon(Icons.Rounded.Edit, contentDescription = strings.renameBtn)
+                IconButton(onClick = onToggleStar) {
+                    Icon(
+                        imageVector = if (track.isStarred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = org.starredOnly,
+                        tint = if (track.isStarred) DetailStarGold else AlpineMuted,
+                    )
+                }
+                IconButton(onClick = { showMetaDialog = true }) {
+                    Icon(Icons.Rounded.Edit, contentDescription = org.editMetaBtn)
                 }
                 IconButton(onClick = onShareGpx) {
                     Icon(Icons.Rounded.Share, contentDescription = strings.exportGpxBtn, tint = AlpineBlue)
@@ -139,6 +174,52 @@ fun TrackDetailScreen(
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // Classification, Location & Notes Summary Card
+            item(key = "meta_card") {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    border = BorderStroke(1.dp, AlpineBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            CategoryBadge(isResort3d = isResortCat, strings = strings)
+                            Text(dateStr, fontSize = 11.sp, color = AlpineMuted)
+                            Spacer(modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = { showMetaDialog = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(org.editMetaBtn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        LocationPill(placeLabel)
+                        if (!track.notes.isNullOrBlank()) {
+                            Surface(
+                                color = AlpineIce,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = track.notes,
+                                    fontSize = 12.sp,
+                                    color = AlpineInk.copy(alpha = 0.85f),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             item(key = "controls") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -266,30 +347,23 @@ fun TrackDetailScreen(
         }
     }
 
-    if (showRenameDialog) {
-        AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            title = { Text(strings.renameTrackTitle, fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    onRename(renameText)
-                    showRenameDialog = false
-                }) {
-                    Text(strings.saveBtn, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text(strings.cancelBtn)
-                }
+    if (showMetaDialog) {
+        RecordCategoryLocationDialog(
+            dialogTitle = org.editMetaTitle,
+            isBatchMode = false,
+            initialTitle = track.title,
+            initialCategory = RecordOrganizer.effectiveCategory(track),
+            initialResortId = track.resortId,
+            initialRegionName = track.regionName,
+            initialLocationLabel = track.locationLabel,
+            initialNotes = track.notes,
+            resorts = resorts,
+            localeCode = localeCode,
+            strings = strings,
+            onDismiss = { showMetaDialog = false },
+            onConfirm = { result ->
+                showMetaDialog = false
+                onUpdateMeta(result)
             },
         )
     }

@@ -14,6 +14,12 @@ data class ParsedTrackFile(
     val title: String?,
     val activityTypeHint: String?, // "ski" | "hike" | null
     val points: List<TrackPointEntity>,
+    val categoryHint: String? = null, // "resort3d" | "explore" | null
+    val resortIdHint: String? = null,
+    val regionNameHint: String? = null,
+    val locationLabelHint: String? = null,
+    val notesHint: String? = null,
+    val isStarredHint: Boolean = false,
 )
 
 /**
@@ -66,6 +72,7 @@ object TrackFileImporter {
         root.normalize()
 
         val metaEl = root.firstChildElement("metadata")
+        val extEl = metaEl?.firstChildElement("extensions")
         val trkEl = root.firstChildElement("trk")
         val rteEl = root.firstChildElement("rte")
 
@@ -77,8 +84,17 @@ object TrackFileImporter {
                 if (nodes.length > 0) nodes.item(0).textContent?.trim()?.takeIf { it.isNotEmpty() } else null
             }
 
+        val extCategory = extEl?.extensionText("category")
+        val extActivityType = extEl?.extensionText("activityType")
+        val extResortId = extEl?.extensionText("resortId")
+        val extRegionName = extEl?.extensionText("regionName")
+        val extLocationLabel = extEl?.extensionText("locationLabel")
+        val extNotes = extEl?.extensionText("notes")
+        val extStarred = extEl?.extensionText("starred")?.equals("true", ignoreCase = true) == true
+
         val rawType = (
-            trkEl?.directChildText("type")
+            extActivityType
+                ?: trkEl?.directChildText("type")
                 ?: rteEl?.directChildText("type")
                 ?: metaEl?.directChildText("type")
                 ?: doc.getElementsByTagName("type").let { nodes ->
@@ -93,16 +109,16 @@ object TrackFileImporter {
         }
 
         val points = mutableListOf<TrackPointEntity>()
-        val trkSegs = doc.getElementsByTagName("trkseg")
+        val trkSegs = root.elementsByLocalName("trkseg")
         var fallbackEpoch = System.currentTimeMillis() - 600_000L
 
-        if (trkSegs.length > 0) {
-            for (s in 0 until trkSegs.length) {
-                val segEl = trkSegs.item(s) as? Element ?: continue
+        if (trkSegs.isNotEmpty()) {
+            trkSegs.forEachIndexed { s, segEl ->
                 var child: Node? = segEl.firstChild
                 var ptIdx = 0
                 while (child != null) {
-                    if (child.nodeType == Node.ELEMENT_NODE && child.nodeName.equals("trkpt", ignoreCase = true)) {
+                    val localName = child.nodeName.substringAfter(':', child.nodeName)
+                    if (child.nodeType == Node.ELEMENT_NODE && localName.equals("trkpt", ignoreCase = true)) {
                         val el = child as Element
                         val lat = el.getAttribute("lat").toDoubleOrNull()?.takeIf { it.isFinite() && it in -90.0..90.0 }
                         val lon = el.getAttribute("lon").toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 }
@@ -126,9 +142,8 @@ object TrackFileImporter {
             }
         } else {
             // Fallback to <rtept>
-            val rtePts = doc.getElementsByTagName("rtept")
-            for (i in 0 until rtePts.length) {
-                val el = rtePts.item(i) as? Element ?: continue
+            val rtePts = root.elementsByLocalName("rtept")
+            for (el in rtePts) {
                 val lat = el.getAttribute("lat").toDoubleOrNull()?.takeIf { it.isFinite() && it in -90.0..90.0 } ?: continue
                 val lon = el.getAttribute("lon").toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 } ?: continue
                 val ele = el.directChildText("ele")?.toDoubleOrNull()?.takeIf { it.isFinite() }
@@ -144,7 +159,17 @@ object TrackFileImporter {
             }
         }
 
-        return ParsedTrackFile(title = title, activityTypeHint = typeHint, points = points.sortedBy { it.timestampMs })
+        return ParsedTrackFile(
+            title = title,
+            activityTypeHint = typeHint,
+            points = points.sortedBy { it.timestampMs },
+            categoryHint = extCategory,
+            resortIdHint = extResortId,
+            regionNameHint = extRegionName,
+            locationLabelHint = extLocationLabel,
+            notesHint = extNotes,
+            isStarredHint = extStarred,
+        )
     }
 
     fun parseTcx(input: InputStream, trackId: String = "imported"): ParsedTrackFile {
@@ -371,11 +396,27 @@ object TrackFileImporter {
     private fun readUint32(bytes: ByteArray, pos: Int, bigEndian: Boolean): Long =
         readInt32(bytes, pos, bigEndian).toLong() and 0xFFFFFFFFL
 
+    private fun Element.elementsByLocalName(tag: String): List<Element> {
+        val result = mutableListOf<Element>()
+        val all = getElementsByTagName("*")
+        for (i in 0 until all.length) {
+            val el = all.item(i) as? Element ?: continue
+            val local = el.nodeName.substringAfter(':', el.nodeName)
+            if (local.equals(tag, ignoreCase = true)) {
+                result += el
+            }
+        }
+        return result
+    }
+
     private fun Element.firstChildElement(tag: String): Element? {
         var child: Node? = firstChild
         while (child != null) {
-            if (child.nodeType == Node.ELEMENT_NODE && child.nodeName.equals(tag, ignoreCase = true)) {
-                return child as Element
+            if (child.nodeType == Node.ELEMENT_NODE) {
+                val local = child.nodeName.substringAfter(':', child.nodeName)
+                if (local.equals(tag, ignoreCase = true)) {
+                    return child as Element
+                }
             }
             child = child.nextSibling
         }
@@ -384,6 +425,21 @@ object TrackFileImporter {
 
     private fun Element.directChildText(tag: String): String? =
         firstChildElement(tag)?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun Element.extensionText(localName: String): String? {
+        var child: Node? = firstChild
+        while (child != null) {
+            if (child.nodeType == Node.ELEMENT_NODE) {
+                val n = child.nodeName
+                val stripped = n.substringAfter(':', n)
+                if (stripped.equals(localName, ignoreCase = true)) {
+                    return child.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            }
+            child = child.nextSibling
+        }
+        return null
+    }
 
     private fun extractFitTimestampSec(
         bytes: ByteArray,

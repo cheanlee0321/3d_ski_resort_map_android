@@ -11,8 +11,11 @@ import app.skiresort3d.data.db.TrackEntity
 import app.skiresort3d.data.db.TrackPointEntity
 import app.skiresort3d.data.db.TrackSegmentEntity
 import app.skiresort3d.data.geo.DemElevationSampler
+import app.skiresort3d.data.io.GpxBatchZipExporter
 import app.skiresort3d.data.io.GpxSerializer
 import app.skiresort3d.data.io.TrackFileImporter
+import app.skiresort3d.data.model.RecordCategory
+import app.skiresort3d.data.model.RecordOrganizer
 import app.skiresort3d.data.model.ResortItem
 import app.skiresort3d.data.repository.PackRepository
 import app.skiresort3d.data.repository.TrackRepository
@@ -42,6 +45,11 @@ data class TrackDetailState(
 sealed interface RecordsToastEvent {
     data class ImportSuccess(val title: String, val pointCount: Int) : RecordsToastEvent
     data object ImportFailed : RecordsToastEvent
+    data class BatchUpdated(val count: Int) : RecordsToastEvent
+    data class BatchDeleted(val count: Int) : RecordsToastEvent
+    data class ZipExported(val count: Int) : RecordsToastEvent
+    data object ZipExportFailed : RecordsToastEvent
+    data class AutoClassified(val count: Int) : RecordsToastEvent
 }
 
 class RecordsViewModel(application: Application) : AndroidViewModel(application) {
@@ -98,7 +106,9 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
             action = TrackRecordingService.ACTION_START,
             activityType = activityType,
             resortId = matchedResort?.id,
+            regionName = matchedResort?.regionName,
             locationLabel = matchedResort?.nameZh,
+            category = if (matchedResort != null) RecordCategory.RESORT_3D else RecordCategory.EXPLORE,
             intervalSec = intervalSec,
             resumeTrackId = resumeTrackId,
         )
@@ -118,6 +128,10 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
 
     fun finalizeUnfinishedTrack(trackId: String) {
         viewModelScope.launch {
+            val resorts = withContext(Dispatchers.IO) {
+                runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
+            }
+            trackRepo.autoResolveLocationIfMissing(trackId, resorts, appContext)
             trackRepo.recomputeAndSaveStats(trackId, markFinished = true)
             _unfinishedTrack.value = null
         }
@@ -145,6 +159,109 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
             if (_selectedDetail.value?.track?.id == trackId) {
                 openTrackDetail(trackId)
             }
+        }
+    }
+
+    fun updateTrackMeta(
+        trackId: String,
+        title: String,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+        notes: String?,
+    ) {
+        viewModelScope.launch {
+            trackRepo.updateTrackMeta(
+                trackId = trackId,
+                title = title,
+                category = category,
+                resortId = resortId,
+                regionName = regionName,
+                locationLabel = locationLabel,
+                notes = notes,
+            )
+            if (_selectedDetail.value?.track?.id == trackId) {
+                openTrackDetail(trackId)
+            }
+        }
+    }
+
+    fun toggleTrackStar(trackId: String, currentStarred: Boolean) {
+        viewModelScope.launch {
+            trackRepo.setTrackStarred(trackId, !currentStarred)
+            if (_selectedDetail.value?.track?.id == trackId) {
+                openTrackDetail(trackId)
+            }
+        }
+    }
+
+    fun batchUpdateTracks(
+        trackIds: Collection<String>,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+    ) {
+        val ids = trackIds.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            trackRepo.batchUpdateOrganization(ids, category, resortId, regionName, locationLabel)
+            _toastEvent.value = RecordsToastEvent.BatchUpdated(ids.size)
+            val currentDetailId = _selectedDetail.value?.track?.id
+            if (currentDetailId != null && currentDetailId in ids) {
+                openTrackDetail(currentDetailId)
+            }
+        }
+    }
+
+    fun batchDeleteTracks(trackIds: Collection<String>) {
+        val ids = trackIds.toList()
+        if (ids.isEmpty()) return
+        if (_selectedDetail.value?.track?.id in ids) {
+            detailLoadJob?.cancel()
+            detailLoadJob = null
+            _selectedDetail.value = null
+        }
+        viewModelScope.launch {
+            trackRepo.deleteTracks(ids)
+            _toastEvent.value = RecordsToastEvent.BatchDeleted(ids.size)
+        }
+    }
+
+    fun exportTracksZip(context: Context, trackIds: Collection<String>) {
+        val ids = trackIds.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val bundle = withContext(Dispatchers.IO) {
+                ids.mapNotNull { id ->
+                    val track = trackRepo.getTrack(id) ?: return@mapNotNull null
+                    val pts = trackRepo.getPoints(id)
+                    track to pts
+                }
+            }
+            if (bundle.isEmpty()) {
+                _toastEvent.value = RecordsToastEvent.ZipExportFailed
+                return@launch
+            }
+            val ok = withContext(Dispatchers.IO) {
+                GpxBatchZipExporter.exportAndShareTracksZip(context, bundle)
+            }
+            _toastEvent.value = if (ok) {
+                RecordsToastEvent.ZipExported(bundle.size)
+            } else {
+                RecordsToastEvent.ZipExportFailed
+            }
+        }
+    }
+
+    fun autoClassifyAllTracks() {
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                val resorts = runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
+                trackRepo.autoClassifyAllTracks(resorts, appContext)
+            }
+            _toastEvent.value = RecordsToastEvent.AutoClassified(count)
         }
     }
 
@@ -188,7 +305,7 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
 
     fun buildReplaySession(detail: TrackDetailState): ReplaySession? {
         val json = ReplayJsonBuilder.buildJson(detail.track, detail.points, detail.segments) ?: return null
-        val useThreeJs = detail.track.activityType == "ski" &&
+        val useThreeJs = RecordOrganizer.effectiveCategory(detail.track) == RecordCategory.RESORT_3D &&
             !detail.track.resortId.isNullOrBlank() &&
             packRepo.isPackBundled(detail.track.resortId)
         return ReplaySession(
@@ -201,6 +318,19 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
             startTimeMs = detail.points.first().timestampMs,
             endTimeMs = detail.points.last().timestampMs,
         )
+    }
+
+    fun buildReplaySessionForTrack(trackId: String, onReady: (ReplaySession?) -> Unit) {
+        viewModelScope.launch {
+            val track = trackRepo.getTrack(trackId)
+            if (track == null) {
+                onReady(null)
+                return@launch
+            }
+            val pts = trackRepo.getPoints(trackId)
+            val segs = trackRepo.getSegments(trackId)
+            onReady(buildReplaySession(TrackDetailState(track, pts, segs)))
+        }
     }
 
     fun importFromUri(uri: Uri, openAfterImport: Boolean = true) {
@@ -216,22 +346,32 @@ class RecordsViewModel(application: Application) : AndroidViewModel(application)
 
                     val fallbackTitle = fileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "Imported Track"
                     val resorts = runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
-                    val first = parsed.points.first()
-                    val matched = DemElevationSampler.findContainingResort(first.lat, first.lon, resorts)
-                    val resolvedType = parsed.activityTypeHint ?: if (matched != null) "ski" else "hike"
 
                     val entity = TrackEntity(
                         id = newId,
                         title = parsed.title ?: fallbackTitle,
-                        activityType = resolvedType,
+                        activityType = parsed.activityTypeHint ?: "",
                         source = "imported",
-                        resortId = matched?.id,
-                        locationLabel = matched?.nameZh,
+                        resortId = parsed.resortIdHint,
+                        locationLabel = parsed.locationLabelHint,
                         startedAtMs = parsed.points.first().timestampMs,
                         endedAtMs = parsed.points.last().timestampMs,
                         isFinished = true,
+                        category = parsed.categoryHint ?: RecordCategory.EXPLORE,
+                        regionName = parsed.regionNameHint,
+                        notes = parsed.notesHint,
+                        isStarred = parsed.isStarredHint,
                     )
-                    trackRepo.insertImportedTrack(entity, parsed.points, resorts)
+                    trackRepo.insertImportedTrack(
+                        track = entity,
+                        points = parsed.points,
+                        resorts = resorts,
+                        context = appContext,
+                        categoryHint = parsed.categoryHint,
+                        resortIdHint = parsed.resortIdHint,
+                        regionNameHint = parsed.regionNameHint,
+                        locationLabelHint = parsed.locationLabelHint,
+                    )
                 }.getOrNull()
             }
 

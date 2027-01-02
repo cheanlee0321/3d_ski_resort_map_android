@@ -5,12 +5,16 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import app.skiresort3d.data.db.TrackEntity
 import app.skiresort3d.data.db.TrackPointEntity
+import app.skiresort3d.data.model.RecordCategory
+import app.skiresort3d.data.model.RecordOrganizer
 import java.io.File
 import java.time.Instant
+import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 object GpxSerializer {
+    const val SKI3D_NS = "https://skiresort3d.app/gpx/1"
 
     private fun formatIsoUtc(epochMs: Long): String =
         Instant.ofEpochMilli(epochMs).truncatedTo(ChronoUnit.SECONDS).toString()
@@ -22,15 +26,59 @@ object GpxSerializer {
         .replace("\"", "&quot;")
         .replace("'", "&apos;")
 
+    fun sanitizeFileSegment(raw: String, maxLen: Int = 36): String = raw
+        .trim()
+        .replace(Regex("[^a-zA-Z0-9\\u3040-\\u30ff\\u3400-\\u9fff_-]+"), "_")
+        .trim('_')
+        .take(maxLen)
+
+    fun buildStructuredFileName(
+        track: TrackEntity,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val dateStr = RecordOrganizer.dateKey(track.startedAtMs, zoneId)
+        val cat = RecordOrganizer.effectiveCategory(track)
+        val catLabel = if (cat == RecordCategory.RESORT_3D) "3D雪場" else "探索登山"
+        val locPart = track.locationLabel?.let { sanitizeFileSegment(it, 24) }.orEmpty()
+        val titlePart = sanitizeFileSegment(track.title, 32)
+        val tail = when {
+            locPart.isNotEmpty() && titlePart.isNotEmpty() && !titlePart.contains(locPart) -> "${locPart}_${titlePart}"
+            titlePart.isNotEmpty() -> titlePart
+            locPart.isNotEmpty() -> locPart
+            else -> "track_${track.id.take(8)}"
+        }
+        return "${dateStr}_${catLabel}_${tail}.gpx"
+    }
+
     fun toGpx11Xml(track: TrackEntity, points: List<TrackPointEntity>): String {
-        val sb = StringBuilder(points.size * 96 + 512)
+        val effectiveCat = RecordOrganizer.effectiveCategory(track)
+        val sb = StringBuilder(points.size * 96 + 768)
         sb.append("""<?xml version="1.0" encoding="UTF-8"?>""").append('\n')
         sb.append(
-            """<gpx version="1.1" creator="3D Ski Resort Android" xmlns="http://www.topografix.com/GPX/1/1">""",
+            """<gpx version="1.1" creator="3D Ski Resort Android" xmlns="http://www.topografix.com/GPX/1/1" xmlns:ski3d="$SKI3D_NS">""",
         ).append('\n')
         sb.append("  <metadata>\n")
         sb.append("    <name>").append(escapeXml(track.title)).append("</name>\n")
         sb.append("    <time>").append(formatIsoUtc(track.startedAtMs)).append("</time>\n")
+        sb.append("    <extensions>\n")
+        sb.append("      <ski3d:category>").append(escapeXml(effectiveCat)).append("</ski3d:category>\n")
+        sb.append("      <ski3d:activityType>").append(escapeXml(track.activityType)).append("</ski3d:activityType>\n")
+        track.resortId?.takeIf { it.isNotBlank() }?.let {
+            sb.append("      <ski3d:resortId>").append(escapeXml(it)).append("</ski3d:resortId>\n")
+        }
+        track.regionName?.takeIf { it.isNotBlank() }?.let {
+            sb.append("      <ski3d:regionName>").append(escapeXml(it)).append("</ski3d:regionName>\n")
+        }
+        track.locationLabel?.takeIf { it.isNotBlank() }?.let {
+            sb.append("      <ski3d:locationLabel>").append(escapeXml(it)).append("</ski3d:locationLabel>\n")
+        }
+        track.notes?.takeIf { it.isNotBlank() }?.let {
+            sb.append("      <ski3d:notes>").append(escapeXml(it)).append("</ski3d:notes>\n")
+        }
+        if (track.isStarred) {
+            sb.append("      <ski3d:starred>true</ski3d:starred>\n")
+        }
+        sb.append("    </extensions>\n")
         sb.append("  </metadata>\n")
         sb.append("  <trk>\n")
         sb.append("    <name>").append(escapeXml(track.title)).append("</name>\n")
@@ -62,9 +110,8 @@ object GpxSerializer {
     fun exportAndShare(context: Context, track: TrackEntity, points: List<TrackPointEntity>): Boolean {
         return runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeName = track.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fff_-]+"), "_").take(40)
-                .ifBlank { "track_${track.id.take(8)}" }
-            val file = File(exportDir, "$safeName.gpx")
+            val fileName = buildStructuredFileName(track)
+            val file = File(exportDir, fileName)
             file.writeText(toGpx11Xml(track, points), Charsets.UTF_8)
 
             val uri = FileProvider.getUriForFile(

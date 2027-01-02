@@ -882,24 +882,32 @@ class FirebaseTeamBackend(
             Result.failure(t)
         }
 
-    private fun isSafeCacheId(value: String): Boolean =
-        value.isNotEmpty() && value.length <= 128 && value.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+    companion object {
+        internal fun isSafeCacheId(value: String): Boolean =
+            value.isNotEmpty() && value.length <= 128 && value.all { it.isLetterOrDigit() || it == '_' || it == '-' }
 
-    private fun sessionTeamCacheDir(teamId: String): File? {
-        if (!isSafeCacheId(teamId)) return null
-        val root = File(appContext.filesDir, "team_sessions").canonicalFile
-        val target = File(root, teamId).canonicalFile
-        if (target.parentFile != root) return null
-        return target
+        internal fun resolveSafeSessionTeamCacheDir(filesDir: File, teamId: String): File? {
+            if (!isSafeCacheId(teamId)) return null
+            val root = File(filesDir, "team_sessions").canonicalFile
+            val target = File(root, teamId).canonicalFile
+            if (target.parentFile != root) return null
+            return target
+        }
+
+        internal fun resolveSafeSessionCacheDir(filesDir: File, teamId: String, sessionId: String): File? {
+            if (!isSafeCacheId(teamId) || !isSafeCacheId(sessionId)) return null
+            val teamDir = resolveSafeSessionTeamCacheDir(filesDir, teamId) ?: return null
+            val target = File(teamDir, sessionId).canonicalFile
+            if (target.parentFile != teamDir) return null
+            return target
+        }
     }
 
-    private fun sessionCacheDir(teamId: String, sessionId: String): File? {
-        if (!isSafeCacheId(teamId) || !isSafeCacheId(sessionId)) return null
-        val teamDir = sessionTeamCacheDir(teamId) ?: return null
-        val target = File(teamDir, sessionId).canonicalFile
-        if (target.parentFile != teamDir) return null
-        return target
-    }
+    private fun sessionTeamCacheDir(teamId: String): File? =
+        resolveSafeSessionTeamCacheDir(appContext.filesDir, teamId)
+
+    private fun sessionCacheDir(teamId: String, sessionId: String): File? =
+        resolveSafeSessionCacheDir(appContext.filesDir, teamId, sessionId)
 
     private fun writeLocalSessionArtifacts(teamId: String, sessionId: String, mergedGpx: String, multiReplayJson: String) {
         runCatching {
@@ -987,8 +995,10 @@ class FirebaseTeamBackend(
                         val myUid = _currentUser.value?.uid
                         myUid?.let { uid ->
                             backendScope.launch {
-                                runCatching {
-                                    rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                runCatchingCancellable {
+                                    withTimeoutOrNull(2_500L) {
+                                        rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                    }
                                 }
                             }
                         }
@@ -1010,8 +1020,10 @@ class FirebaseTeamBackend(
                     if (!stillMember) {
                         myUid?.let { uid ->
                             backendScope.launch {
-                                runCatching {
-                                    rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                runCatchingCancellable {
+                                    withTimeoutOrNull(2_500L) {
+                                        rtdb.getReference("teams/$teamId/locations/$uid").removeValue().await()
+                                    }
                                 }
                             }
                         }

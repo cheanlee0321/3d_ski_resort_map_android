@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import app.skiresort3d.data.model.RecordCategory
 
 @Entity(tableName = "tracks")
 data class TrackEntity(
@@ -32,6 +33,10 @@ data class TrackEntity(
     val maxEleM: Double? = null,
     val demCorrected: Boolean = false,
     val pointCount: Int = 0,
+    val category: String = if (!resortId.isNullOrBlank()) RecordCategory.RESORT_3D else RecordCategory.EXPLORE,
+    val regionName: String? = null,
+    val notes: String? = null,
+    val isStarred: Boolean = false,
 )
 
 @Entity(

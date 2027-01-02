@@ -66,6 +66,9 @@ interface TrackDao {
     @Query("SELECT * FROM tracks WHERE isFinished = 1 ORDER BY startedAtMs DESC")
     fun observeFinishedTracks(): Flow<List<TrackEntity>>
 
+    @Query("SELECT * FROM tracks WHERE isFinished = 1 ORDER BY startedAtMs DESC")
+    suspend fun getAllFinishedTracks(): List<TrackEntity>
+
     @Query("SELECT * FROM tracks ORDER BY startedAtMs DESC")
     fun observeAllTracks(): Flow<List<TrackEntity>>
 
@@ -87,6 +90,52 @@ interface TrackDao {
     @Query("UPDATE tracks SET title = :title WHERE id = :trackId")
     suspend fun renameTrack(trackId: String, title: String)
 
+    @Query(
+        """
+        UPDATE tracks
+        SET title = :title,
+            category = :category,
+            resortId = :resortId,
+            regionName = :regionName,
+            locationLabel = :locationLabel,
+            notes = :notes
+        WHERE id = :trackId
+        """,
+    )
+    suspend fun updateTrackMeta(
+        trackId: String,
+        title: String,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+        notes: String?,
+    )
+
+    @Query("UPDATE tracks SET isStarred = :isStarred WHERE id = :trackId")
+    suspend fun setTrackStarred(trackId: String, isStarred: Boolean)
+
+    @Query(
+        """
+        UPDATE tracks
+        SET category = :category,
+            resortId = :resortId,
+            regionName = :regionName,
+            locationLabel = :locationLabel
+        WHERE id IN (:trackIds)
+        """,
+    )
+    suspend fun batchUpdateTracksOrganization(
+        trackIds: List<String>,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+    )
+
     @Query("DELETE FROM tracks WHERE id = :trackId")
     suspend fun deleteTrack(trackId: String)
+
+    @Query("DELETE FROM tracks WHERE id IN (:trackIds)")
+    suspend fun deleteTracks(trackIds: List<String>)
 }

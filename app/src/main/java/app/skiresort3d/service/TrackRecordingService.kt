@@ -32,6 +32,7 @@ import app.skiresort3d.data.db.TrackPointEntity
 import app.skiresort3d.data.geo.DemElevationSampler
 import app.skiresort3d.data.geo.GeoUtils
 import app.skiresort3d.data.geo.UserLocation
+import app.skiresort3d.data.model.RecordCategory
 import app.skiresort3d.data.repository.PackRepository
 import app.skiresort3d.data.repository.TrackRepository
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -62,6 +63,7 @@ class TrackRecordingService : Service(), SensorEventListener {
     private val serviceScope = CoroutineScope(SupervisorJob() + dbDispatcher)
     private val dbMutex = Mutex()
     private lateinit var fusedClient: FusedLocationProviderClient
+    private lateinit var packRepository: PackRepository
     private lateinit var trackRepository: TrackRepository
     private var sensorManager: SensorManager? = null
     @Volatile private var latestPressureHpa: Double? = null
@@ -97,8 +99,8 @@ class TrackRecordingService : Service(), SensorEventListener {
         super.onCreate()
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
         val db = SkiResortDatabase.getInstance(this)
-        val packRepo = PackRepository(this)
-        trackRepository = TrackRepository(db.trackDao(), DemElevationSampler(packRepo))
+        packRepository = PackRepository(this)
+        trackRepository = TrackRepository(db.trackDao(), DemElevationSampler(packRepository))
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         createNotificationChannel()
     }
@@ -113,10 +115,20 @@ class TrackRecordingService : Service(), SensorEventListener {
             ACTION_START -> {
                 val activityType = intent.getStringExtra(EXTRA_ACTIVITY_TYPE) ?: "ski"
                 val resortId = intent.getStringExtra(EXTRA_RESORT_ID)
+                val regionName = intent.getStringExtra(EXTRA_REGION_NAME)
                 val locationLabel = intent.getStringExtra(EXTRA_LOCATION_LABEL)
+                val category = intent.getStringExtra(EXTRA_CATEGORY)
                 val intervalSec = intent.getIntExtra(EXTRA_INTERVAL_SEC, 1).coerceIn(1, 5)
                 val resumeTrackId = intent.getStringExtra(EXTRA_RESUME_TRACK_ID)
-                startRecording(activityType, resortId, locationLabel, intervalSec, resumeTrackId)
+                startRecording(
+                    activityType = activityType,
+                    resortId = resortId,
+                    regionName = regionName,
+                    locationLabel = locationLabel,
+                    category = category,
+                    intervalSec = intervalSec,
+                    resumeTrackId = resumeTrackId,
+                )
             }
             ACTION_PAUSE -> {
                 if (activeTrackId == null && !isStarting) stopSelf() else pauseRecording()
@@ -142,7 +154,9 @@ class TrackRecordingService : Service(), SensorEventListener {
     private fun startRecording(
         activityType: String,
         resortId: String?,
+        regionName: String?,
         locationLabel: String?,
+        category: String?,
         intervalSec: Int,
         resumeTrackId: String?,
     ) {
@@ -195,7 +209,7 @@ class TrackRecordingService : Service(), SensorEventListener {
                         lastSavedLocation = null
                         existing.id
                     } else {
-                        createNewTrack(activityType, resortId, locationLabel, nowMs)
+                        createNewTrack(activityType, resortId, regionName, locationLabel, category, nowMs)
                     }
                 } else {
                     pointCount = 0
@@ -203,7 +217,7 @@ class TrackRecordingService : Service(), SensorEventListener {
                     activeElapsedSec = 0L
                     lastSavedLocation = null
                     nextPointIsBreak = false
-                    createNewTrack(activityType, resortId, locationLabel, nowMs)
+                    createNewTrack(activityType, resortId, regionName, locationLabel, category, nowMs)
                 }
             }
             activeTrackId = trackId
@@ -257,13 +271,16 @@ class TrackRecordingService : Service(), SensorEventListener {
     private suspend fun createNewTrack(
         activityType: String,
         resortId: String?,
+        regionName: String?,
         locationLabel: String?,
+        category: String?,
         nowMs: Long,
     ): String {
         val id = UUID.randomUUID().toString()
         val timeLabel = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(nowMs))
         val prefix = if (activityType == "ski") "Ski" else "Hike"
         val title = if (!locationLabel.isNullOrBlank()) "$locationLabel · $timeLabel" else "$prefix · $timeLabel"
+        val resolvedCat = RecordCategory.normalize(category, resortId)
         trackRepository.insertTrack(
             TrackEntity(
                 id = id,
@@ -274,6 +291,8 @@ class TrackRecordingService : Service(), SensorEventListener {
                 locationLabel = locationLabel,
                 startedAtMs = nowMs,
                 isFinished = false,
+                category = resolvedCat,
+                regionName = regionName,
             ),
         )
         return id
@@ -331,6 +350,8 @@ class TrackRecordingService : Service(), SensorEventListener {
                 val finishedId = activeTrackId
                 activeTrackId = null
                 if (finishedId != null) {
+                    val resorts = runCatching { packRepository.loadCatalog().resorts }.getOrDefault(emptyList())
+                    trackRepository.autoResolveLocationIfMissing(finishedId, resorts, this@TrackRecordingService)
                     trackRepository.recomputeAndSaveStats(finishedId, markFinished = true)
                 }
             }
@@ -577,7 +598,9 @@ class TrackRecordingService : Service(), SensorEventListener {
 
         const val EXTRA_ACTIVITY_TYPE = "activity_type"
         const val EXTRA_RESORT_ID = "resort_id"
+        const val EXTRA_REGION_NAME = "region_name"
         const val EXTRA_LOCATION_LABEL = "location_label"
+        const val EXTRA_CATEGORY = "category"
         const val EXTRA_INTERVAL_SEC = "interval_sec"
         const val EXTRA_RESUME_TRACK_ID = "resume_track_id"
 
@@ -586,7 +609,9 @@ class TrackRecordingService : Service(), SensorEventListener {
             action: String,
             activityType: String = "ski",
             resortId: String? = null,
+            regionName: String? = null,
             locationLabel: String? = null,
+            category: String? = null,
             intervalSec: Int = 1,
             resumeTrackId: String? = null,
         ) {
@@ -607,7 +632,9 @@ class TrackRecordingService : Service(), SensorEventListener {
                 this.action = action
                 putExtra(EXTRA_ACTIVITY_TYPE, activityType)
                 putExtra(EXTRA_RESORT_ID, resortId)
+                putExtra(EXTRA_REGION_NAME, regionName)
                 putExtra(EXTRA_LOCATION_LABEL, locationLabel)
+                putExtra(EXTRA_CATEGORY, category)
                 putExtra(EXTRA_INTERVAL_SEC, intervalSec)
                 putExtra(EXTRA_RESUME_TRACK_ID, resumeTrackId)
             }

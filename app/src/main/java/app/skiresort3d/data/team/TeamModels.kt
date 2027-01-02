@@ -149,8 +149,11 @@ object TeamRules {
             .find(trimmed)
             ?.groupValues
             ?.getOrNull(1)
-        val afterJoin = if (trimmed.contains("join/", ignoreCase = true)) {
-            trimmed.substringAfter("join/", "")
+        val joinMatch = Regex("""join/""", RegexOption.IGNORE_CASE).find(trimmed)
+        val afterJoin = if (joinMatch != null) {
+            trimmed.substring(joinMatch.range.last + 1)
+                .substringBefore('?')
+                .substringBefore('#')
         } else {
             trimmed
         }

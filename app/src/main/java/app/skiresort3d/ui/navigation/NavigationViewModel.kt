@@ -14,8 +14,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.skiresort3d.data.db.RouteEntity
 import app.skiresort3d.data.db.SkiResortDatabase
+import app.skiresort3d.data.geo.RecordLocationResolver
 import app.skiresort3d.data.geo.UserLocation
+import app.skiresort3d.data.io.GpxBatchZipExporter
 import app.skiresort3d.data.io.RouteGpxSerializer
+import app.skiresort3d.data.model.RecordCategory
+import app.skiresort3d.data.model.RecordOrganizer
 import app.skiresort3d.data.model.RouteWaypoint
 import app.skiresort3d.data.navigation.NavigationEngine
 import app.skiresort3d.data.navigation.NavigationState
@@ -56,6 +60,10 @@ sealed interface RoutesToastEvent {
     data object ImportFailed : RoutesToastEvent
     data object NoRouteToSave : RoutesToastEvent
     data object OutOfResortBounds : RoutesToastEvent
+    data class BatchUpdated(val count: Int) : RoutesToastEvent
+    data class BatchDeleted(val count: Int) : RoutesToastEvent
+    data class ZipExported(val count: Int) : RoutesToastEvent
+    data class AutoClassified(val count: Int) : RoutesToastEvent
 }
 
 data class SkiPlanDraftState(
@@ -288,12 +296,18 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
                     return@launch
                 }
             }
+            val regionName = withContext(Dispatchers.IO) {
+                val resorts = runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
+                draft.resortId?.let { id -> resorts.firstOrNull { it.id == id }?.regionName }
+            }
             val saved = routeRepo.saveRoute(
                 title = draft.title.ifBlank { "${draft.resortName} Plan" },
                 activityType = "ski",
                 resortId = draft.resortId,
                 locationLabel = draft.resortName,
                 waypoints = draft.waypoints,
+                category = RecordCategory.RESORT_3D,
+                regionName = regionName,
             )
             _toastEvent.value = RoutesToastEvent.Saved(saved.title)
             if (startNavAfter) {
@@ -316,6 +330,7 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
             waypointsJson = routeRepo.encodeWaypoints(draft.waypoints),
             createdAtMs = System.currentTimeMillis(),
             updatedAtMs = System.currentTimeMillis(),
+            category = RecordCategory.RESORT_3D,
         )
         if (!RouteGpxSerializer.exportAndShare(context, temp, draft.waypoints)) {
             _toastEvent.value = RoutesToastEvent.ExportFailed
@@ -331,12 +346,21 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) {
                 val parsed = parseExportedExploreRouteJson(rawJson) ?: return@withContext null
+                val resorts = runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
+                val resolved = RecordLocationResolver.resolveWithGeocoder(
+                    context = appContext,
+                    coords = parsed.second.map { it.lat to it.lon },
+                    resorts = resorts,
+                    categoryHint = RecordCategory.EXPLORE,
+                )
                 routeRepo.saveRoute(
                     title = parsed.first,
                     activityType = "hike",
                     resortId = null,
-                    locationLabel = null,
+                    locationLabel = resolved.locationLabel,
                     waypoints = parsed.second,
+                    category = RecordCategory.EXPLORE,
+                    regionName = resolved.regionName,
                 )
             }
             if (saved != null) {
@@ -362,11 +386,109 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
                         activityTypeHint = parsed.activityTypeHint,
                         waypoints = parsed.waypoints,
                         resorts = resorts,
+                        context = appContext,
+                        categoryHint = parsed.categoryHint,
+                        resortIdHint = parsed.resortIdHint,
+                        regionNameHint = parsed.regionNameHint,
+                        locationLabelHint = parsed.locationLabelHint,
+                        notesHint = parsed.notesHint,
+                        isStarredHint = parsed.isStarredHint,
                     )
                 }.getOrNull()
             }
             if (saved != null) _toastEvent.value = RoutesToastEvent.Saved(saved.title)
             else _toastEvent.value = RoutesToastEvent.ImportFailed
+        }
+    }
+
+    fun updateRouteMeta(
+        routeId: String,
+        title: String,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+        notes: String?,
+    ) {
+        viewModelScope.launch {
+            routeRepo.updateRouteMeta(
+                routeId = routeId,
+                title = title,
+                category = category,
+                resortId = resortId,
+                regionName = regionName,
+                locationLabel = locationLabel,
+                notes = notes,
+            )
+        }
+    }
+
+    fun toggleRouteStar(routeId: String, currentStarred: Boolean) {
+        viewModelScope.launch {
+            routeRepo.setRouteStarred(routeId, !currentStarred)
+        }
+    }
+
+    fun batchUpdateRoutes(
+        routeIds: Collection<String>,
+        category: String,
+        resortId: String?,
+        regionName: String?,
+        locationLabel: String?,
+    ) {
+        val ids = routeIds.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            routeRepo.batchUpdateOrganization(ids, category, resortId, regionName, locationLabel)
+            _toastEvent.value = RoutesToastEvent.BatchUpdated(ids.size)
+        }
+    }
+
+    fun batchDeleteRoutes(routeIds: Collection<String>) {
+        val ids = routeIds.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            routeRepo.deleteRoutes(ids)
+            if (_navigationState.value.route?.id in ids) {
+                stopNavigation()
+            }
+            _toastEvent.value = RoutesToastEvent.BatchDeleted(ids.size)
+        }
+    }
+
+    fun exportRoutesZip(context: Context, routeIds: Collection<String>) {
+        val ids = routeIds.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val bundle = withContext(Dispatchers.IO) {
+                ids.mapNotNull { id ->
+                    val route = routeRepo.getRoute(id) ?: return@mapNotNull null
+                    val wps = routeRepo.decodeWaypoints(route)
+                    route to wps
+                }
+            }
+            if (bundle.isEmpty()) {
+                _toastEvent.value = RoutesToastEvent.ExportFailed
+                return@launch
+            }
+            val ok = withContext(Dispatchers.IO) {
+                GpxBatchZipExporter.exportAndShareRoutesZip(context, bundle)
+            }
+            _toastEvent.value = if (ok) {
+                RoutesToastEvent.ZipExported(bundle.size)
+            } else {
+                RoutesToastEvent.ExportFailed
+            }
+        }
+    }
+
+    fun autoClassifyAllRoutes() {
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                val resorts = runCatching { packRepo.loadCatalog().resorts }.getOrDefault(emptyList())
+                routeRepo.autoClassifyAllRoutes(resorts, appContext)
+            }
+            _toastEvent.value = RoutesToastEvent.AutoClassified(count)
         }
     }
 
@@ -406,7 +528,7 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         viewModelScope.launch {
-            val needsBoundsCheck = route.activityType == "ski" &&
+            val needsBoundsCheck = RecordOrganizer.effectiveCategory(route) == RecordCategory.RESORT_3D &&
                 !route.resortId.isNullOrBlank() &&
                 withContext(Dispatchers.IO) { packRepo.isPackBundled(route.resortId) }
             if (needsBoundsCheck) {
@@ -434,7 +556,11 @@ class NavigationViewModel(application: Application) : AndroidViewModel(applicati
         }
         val wps = routeRepo.decodeWaypoints(route)
         if (wps.isEmpty()) return false
-        if (!skipBoundsCheck && route.activityType == "ski" && !route.resortId.isNullOrBlank() && packRepo.isPackBundled(route.resortId)) {
+        if (!skipBoundsCheck &&
+            RecordOrganizer.effectiveCategory(route) == RecordCategory.RESORT_3D &&
+            !route.resortId.isNullOrBlank() &&
+            packRepo.isPackBundled(route.resortId)
+        ) {
             if (!isWaypointsWithinResort(route.resortId, wps)) {
                 _toastEvent.value = RoutesToastEvent.OutOfResortBounds
                 return false

@@ -19,11 +19,13 @@ class ReliveExportBridge(private val context: Context) {
     private var pendingGpxXml: String? = null
     private var pendingGpxName: String = "track.gpx"
 
-    private fun sanitizeFileName(raw: String, fallback: String): String {
-        val base = raw.substringAfterLast('/').substringAfterLast('\\')
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .trim('.')
-        return base.ifEmpty { fallback }.take(80)
+    companion object {
+        internal fun sanitizeFileName(raw: String, fallback: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\')
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trim('.')
+            return base.ifEmpty { fallback }.take(80)
+        }
     }
 
     private fun exportDir(): File {

@@ -20,6 +20,14 @@ class TeamLogicTest {
         assertEquals("DEMO26", TeamRules.normalizeInviteCode("skiresort3d://join/demo26"))
         assertEquals("AB34CD", TeamRules.normalizeInviteCode("  ab-34 cd  "))
         assertEquals("XYZ789", TeamRules.normalizeInviteCode("https://example.com/join/xyz789?foo=1"))
+
+        // Regression: malformed/hyphenated/short join/ deep links must NEVER fall back to "SKIRES"
+        assertEquals("AB34CD", TeamRules.normalizeInviteCode("skiresort3d://join/ab-34cd"))
+        assertEquals("1234", TeamRules.normalizeInviteCode("skiresort3d://join/1234"))
+        assertEquals("", TeamRules.normalizeInviteCode("skiresort3d://join/"))
+        assertEquals("XY12ZW", TeamRules.normalizeInviteCode("https://example.com/JOIN/xy-12-zw?ref=1"))
+        assertEquals("1234", TeamRules.normalizeInviteCode("https://example.com/JOIN/1234?ref=abcd"))
+        assertEquals("ABCDEF", TeamRules.normalizeInviteCode("SKIRESORT3D://JOIN/ab_cd_ef"))
     }
 
     @Test
