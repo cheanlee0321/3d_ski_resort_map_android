@@ -3,6 +3,7 @@ package app.skiresort3d.ui.team
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -88,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.skiresort3d.data.db.RouteEntity
 import app.skiresort3d.data.geo.GeoUtils
+import app.skiresort3d.service.TeamLocationPublishPolicy
 import app.skiresort3d.data.geo.UserLocation
 import app.skiresort3d.data.model.UnitSystem
 import app.skiresort3d.data.team.GroupRecordingSession
@@ -689,7 +691,10 @@ private fun SquadTabContent(
 ) {
     val team = uiState.team ?: return
     var intervalSec by remember(team.id) {
-        mutableIntStateOf(if (uiState.sharingState.isSharing) uiState.sharingState.intervalSec else 5)
+        mutableIntStateOf(
+            if (uiState.sharingState.isSharing) uiState.sharingState.intervalSec
+            else TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC,
+        )
     }
     var autoStopMin by remember(team.id) {
         mutableIntStateOf(if (uiState.sharingState.isSharing) uiState.sharingState.autoStopMinutes else 120)
@@ -817,21 +822,30 @@ private fun SquadTabContent(
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("Interval", fontSize = 11.sp, color = AlpineMuted, modifier = Modifier.width(62.dp))
-                            listOf(3, 5, 10).forEach { sec ->
-                                FilterChip(
-                                    selected = intervalSec == sec,
-                                    onClick = {
-                                        intervalSec = sec
-                                        if (uiState.sharingState.isSharing) {
-                                            onToggleSharing(true, sec, autoStopMin)
-                                        }
-                                    },
-                                    label = { Text("${sec}s", fontSize = 11.sp) },
-                                )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TeamLocationPublishPolicy.INTERVAL_OPTIONS_SEC.forEach { sec ->
+                                    FilterChip(
+                                        selected = intervalSec == sec,
+                                        onClick = {
+                                            intervalSec = sec
+                                            if (uiState.sharingState.isSharing) {
+                                                onToggleSharing(true, sec, autoStopMin)
+                                            }
+                                        },
+                                        label = { Text("${sec}s", fontSize = 11.sp) },
+                                    )
+                                }
                             }
                         }
                         Row(

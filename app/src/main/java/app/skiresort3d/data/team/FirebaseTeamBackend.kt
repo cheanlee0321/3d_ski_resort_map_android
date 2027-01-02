@@ -83,7 +83,9 @@ class FirebaseTeamBackend(
     private var routesListener: ListenerRegistration? = null
     private var sessionsListener: ListenerRegistration? = null
     private var locationsListener: ValueEventListener? = null
+    private var locationsListenedTeamId: String? = null
     private var listenedTeamId: String? = null
+    @Volatile private var isForegroundActive: Boolean = true
     private val sessionsSnapshotGen = AtomicLong(0L)
     @Volatile private var onDisconnectPath: String? = null
     private val proxyBuffer = ConcurrentHashMap<String, CopyOnWriteArrayList<RawTrackPoint>>()
@@ -1033,6 +1035,9 @@ class FirebaseTeamBackend(
                     }
                     upsertJoinedTeam(parsed!!)
                     _currentTeam.value = parsed
+                    synchronized(listenerLock) {
+                        syncLocationsListenerLocked()
+                    }
                 }
 
             routesListener = firestore.collection("teams").document(teamId).collection("routes")
@@ -1084,54 +1089,101 @@ class FirebaseTeamBackend(
                             .map { hydrateSessionFromLocalCache(it) }
                         _completedSessions.value = completed
                         completed.forEach { fetchMissingSessionArtifactsAsync(it) }
-                    }
-                }
-
-            val locRef = rtdb.getReference("teams/$teamId/locations")
-            locationsListener = object : ValueEventListener {
-                override fun onDataChange(snapshot: DataSnapshot) {
-                    if (isDestroyed || synchronized(listenerLock) { listenedTeamId != teamId }) return
-                    val list = ArrayList<LiveMemberLocation>()
-                    val activeSess = _activeSession.value
-                    val currentTeam = _currentTeam.value
-                    val memberUids = currentTeam?.members?.mapTo(HashSet()) { it.uid }
-                    val myUid = _currentUser.value?.uid
-                    val isProxyCollector = activeSess != null && myUid != null &&
-                        (currentTeam?.captainUid == myUid || activeSess.startedByUid == myUid)
-
-                    for (child in snapshot.children) {
-                        val lat = child.child("lat").getValue(Double::class.java) ?: continue
-                        val lon = child.child("lon").getValue(Double::class.java) ?: continue
-                        if (!lat.isFinite() || !lon.isFinite()) continue
-                        val uid = child.child("uid").getValue(String::class.java) ?: child.key ?: continue
-                        if (memberUids != null && uid !in memberUids) continue
-                        val name = child.child("displayName").getValue(String::class.java) ?: "Member"
-                        val color = child.child("colorHex").getValue(String::class.java) ?: "#7c3aed"
-                        val ele = child.child("ele").getValue(Double::class.java)?.takeIf { it.isFinite() }
-                        val heading = child.child("headingDeg").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
-                        val speed = child.child("speedMps").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
-                        val updated = child.child("updatedAtMs").getValue(Long::class.java) ?: 0L
-                        list.add(LiveMemberLocation(uid, name, color, lat, lon, ele, heading, speed, updated))
-
-                        if (isProxyCollector &&
-                            activeSess != null &&
-                            activeSess.consentedUids.contains(uid) &&
-                            updated > 0L &&
-                            updated >= activeSess.startedAtMs - 10_000L
-                        ) {
-                            val prevTs = lastProxyTimestampByUid[uid]
-                            if (prevTs == null || updated > prevTs) {
-                                lastProxyTimestampByUid[uid] = updated
-                                bufferCaptainProxyPoint(uid, RawTrackPoint(updated, lat, lon, ele ?: 0.0))
-                            }
+                        synchronized(listenerLock) {
+                            syncLocationsListenerLocked()
                         }
                     }
-                    _liveLocations.value = list
                 }
 
-                override fun onCancelled(error: DatabaseError) = Unit
-            }.also { locRef.addValueEventListener(it) }
+            syncLocationsListenerLocked()
         }
+    }
+
+    override fun setForegroundActive(active: Boolean) {
+        synchronized(listenerLock) {
+            if (isForegroundActive == active) return
+            isForegroundActive = active
+            syncLocationsListenerLocked()
+        }
+    }
+
+    private fun shouldListenToLocationsLocked(): Boolean {
+        if (isDestroyed || listenedTeamId == null) return false
+        if (isForegroundActive) return true
+        // Keep listening in background only while acting as captain/starter proxy collector for an active group recording session.
+        val activeSess = _activeSession.value ?: return false
+        val myUid = _currentUser.value?.uid ?: return false
+        val team = _currentTeam.value
+        return team?.captainUid == myUid || activeSess.startedByUid == myUid
+    }
+
+    private fun syncLocationsListenerLocked() {
+        val teamId = listenedTeamId
+        if (teamId != null && shouldListenToLocationsLocked()) {
+            attachLocationsListenerLocked(teamId)
+        } else {
+            detachLocationsListenerLocked()
+        }
+    }
+
+    private fun attachLocationsListenerLocked(teamId: String) {
+        if (locationsListener != null && locationsListenedTeamId == teamId) return
+        detachLocationsListenerLocked()
+        val locRef = rtdb.getReference("teams/$teamId/locations")
+        locationsListenedTeamId = teamId
+        locationsListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (isDestroyed || synchronized(listenerLock) { locationsListenedTeamId != teamId }) return
+                val list = ArrayList<LiveMemberLocation>()
+                val activeSess = _activeSession.value
+                val currentTeam = _currentTeam.value
+                val memberUids = currentTeam?.members?.mapTo(HashSet()) { it.uid }
+                val myUid = _currentUser.value?.uid
+                val isProxyCollector = activeSess != null && myUid != null &&
+                    (currentTeam?.captainUid == myUid || activeSess.startedByUid == myUid)
+
+                for (child in snapshot.children) {
+                    val lat = child.child("lat").getValue(Double::class.java) ?: continue
+                    val lon = child.child("lon").getValue(Double::class.java) ?: continue
+                    if (!lat.isFinite() || !lon.isFinite()) continue
+                    val uid = child.child("uid").getValue(String::class.java) ?: child.key ?: continue
+                    if (memberUids != null && uid !in memberUids) continue
+                    val name = child.child("displayName").getValue(String::class.java) ?: "Member"
+                    val color = child.child("colorHex").getValue(String::class.java) ?: "#7c3aed"
+                    val ele = child.child("ele").getValue(Double::class.java)?.takeIf { it.isFinite() }
+                    val heading = child.child("headingDeg").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
+                    val speed = child.child("speedMps").getValue(Double::class.java)?.toFloat()?.takeIf { it.isFinite() }
+                    val updated = child.child("updatedAtMs").getValue(Long::class.java) ?: 0L
+                    list.add(LiveMemberLocation(uid, name, color, lat, lon, ele, heading, speed, updated))
+
+                    if (isProxyCollector &&
+                        activeSess != null &&
+                        activeSess.consentedUids.contains(uid) &&
+                        updated > 0L &&
+                        updated >= activeSess.startedAtMs - 10_000L
+                    ) {
+                        val prevTs = lastProxyTimestampByUid[uid]
+                        if (prevTs == null || updated > prevTs) {
+                            lastProxyTimestampByUid[uid] = updated
+                            bufferCaptainProxyPoint(uid, RawTrackPoint(updated, lat, lon, ele ?: 0.0))
+                        }
+                    }
+                }
+                _liveLocations.value = list
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }.also { locRef.addValueEventListener(it) }
+    }
+
+    private fun detachLocationsListenerLocked() {
+        val oldLocId = locationsListenedTeamId
+        val oldLoc = locationsListener
+        if (oldLocId != null && oldLoc != null) {
+            rtdb.getReference("teams/$oldLocId/locations").removeEventListener(oldLoc)
+        }
+        locationsListener = null
+        locationsListenedTeamId = null
     }
 
     private fun detachTeamListeners() {
@@ -1144,12 +1196,7 @@ class FirebaseTeamBackend(
         teamListener?.remove(); teamListener = null
         routesListener?.remove(); routesListener = null
         sessionsListener?.remove(); sessionsListener = null
-        val oldId = listenedTeamId
-        val oldLoc = locationsListener
-        if (oldId != null && oldLoc != null) {
-            rtdb.getReference("teams/$oldId/locations").removeEventListener(oldLoc)
-        }
-        locationsListener = null
+        detachLocationsListenerLocked()
         listenedTeamId = null
         sessionsSnapshotGen.incrementAndGet()
         proxyBuffer.clear()

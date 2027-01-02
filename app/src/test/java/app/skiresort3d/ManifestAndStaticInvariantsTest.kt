@@ -179,6 +179,34 @@ class ManifestAndStaticInvariantsTest {
         val locSrc = readSource("service/TeamLocationService.kt")
         assertTrue("TeamLocationService must cancel-and-replace publishJob", locSrc.contains("publishJob?.cancel()"))
         assertTrue("TeamLocationService must bound stop cleanup with withTimeoutOrNull", locSrc.contains("withTimeoutOrNull("))
+        assertTrue(
+            "TeamLocationService must gate publishes with TeamLocationPublishPolicy.shouldPublish",
+            locSrc.contains("TeamLocationPublishPolicy.shouldPublish"),
+        )
+        assertTrue(
+            "TeamLocationService must default interval to TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC",
+            locSrc.contains("TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC"),
+        )
+
+        val fbSrc = readSource("data/team/FirebaseTeamBackend.kt")
+        assertTrue(
+            "FirebaseTeamBackend must implement setForegroundActive to manage background listener lifecycle",
+            fbSrc.contains("override fun setForegroundActive("),
+        )
+        assertTrue(
+            "FirebaseTeamBackend must detach RTDB locationsListener via detachLocationsListenerLocked",
+            fbSrc.contains("detachLocationsListenerLocked("),
+        )
+
+        val actSrc = readSource("MainActivity.kt")
+        assertTrue(
+            "MainActivity onStart must notify teamViewModel.onAppForegroundChanged(true)",
+            actSrc.contains("teamViewModel.onAppForegroundChanged(true)"),
+        )
+        assertTrue(
+            "MainActivity onStop must notify teamViewModel.onAppForegroundChanged(false)",
+            actSrc.contains("teamViewModel.onAppForegroundChanged(false)"),
+        )
     }
 
     @Test

@@ -361,6 +361,10 @@ class TeamViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onAppForegroundChanged(isForeground: Boolean) {
+        backend.setForegroundActive(isForeground)
+    }
+
     fun shareInviteLink(context: Context, team: TeamInfo) {
         val link = TeamRules.buildInviteLink(team.inviteCode)
         val text = "Join my ski squad \"${team.name}\" in 3D Ski Resort!\nInvite code: ${team.inviteCode}\n$link"

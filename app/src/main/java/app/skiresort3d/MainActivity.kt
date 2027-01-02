@@ -110,6 +110,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        teamViewModel.onAppForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        teamViewModel.onAppForegroundChanged(false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
         activeFileChooserResult?.invoke(emptyList())
         activeFileChooserResult = null

@@ -49,7 +49,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 data class TeamSharingState(
     val isSharing: Boolean = false,
     val teamId: String? = null,
-    val intervalSec: Int = 5,
+    val intervalSec: Int = TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC,
     val autoStopMinutes: Int = 0, // 0 = manual
     val startedAtMs: Long = 0L,
 )
@@ -97,10 +97,14 @@ class TeamLocationService : Service() {
     private var autoStopJob: Job? = null
     private var publishJob: Job? = null
     private var watchPublishJob: Job? = null
-    private var intervalSec: Int = 5
+    private var intervalSec: Int = TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC
     private var autoStopMinutes: Int = 0
     private var teamId: String? = null
     private var teamName: String = "Team"
+    private var lastPublishedTeamId: String? = null
+    private var lastPublishedLat: Double? = null
+    private var lastPublishedLon: Double? = null
+    private var lastPublishedAtMs: Long = 0L
     @Volatile private var isStopping: Boolean = false
     @Volatile private var clearedOnStop: Boolean = false
     @Volatile private var sessionGeneration: Long = 0L
@@ -144,12 +148,39 @@ class TeamLocationService : Service() {
             publishJob = serviceScope.launch {
                 publishMutex.withLock {
                     if (isStopping || sessionGeneration != gen) return@withLock
-                    withTimeoutOrNull(4_000L) {
-                        TeamLocationBridge.onPublish?.invoke(activeTeamId, memberLoc)
-                    }
+                    publishIfEligibleLocked(activeTeamId, memberLoc)
                 }
             }
         }
+    }
+
+    private suspend fun publishIfEligibleLocked(activeTeamId: String, memberLoc: LiveMemberLocation) {
+        val sameTeam = lastPublishedTeamId == activeTeamId
+        val shouldSend = TeamLocationPublishPolicy.shouldPublish(
+            lastPublishedLat = if (sameTeam) lastPublishedLat else null,
+            lastPublishedLon = if (sameTeam) lastPublishedLon else null,
+            lastPublishedAtMs = if (sameTeam) lastPublishedAtMs else 0L,
+            nextLat = memberLoc.lat,
+            nextLon = memberLoc.lon,
+            nowMs = memberLoc.updatedAtMs,
+        )
+        if (!shouldSend) return
+        val completed = withTimeoutOrNull(4_000L) {
+            TeamLocationBridge.onPublish?.invoke(activeTeamId, memberLoc)
+        } != null
+        if (completed) {
+            lastPublishedTeamId = activeTeamId
+            lastPublishedLat = memberLoc.lat
+            lastPublishedLon = memberLoc.lon
+            lastPublishedAtMs = memberLoc.updatedAtMs
+        }
+    }
+
+    private fun resetLastPublishedLocked() {
+        lastPublishedTeamId = null
+        lastPublishedLat = null
+        lastPublishedLon = null
+        lastPublishedAtMs = 0L
     }
 
     override fun onCreate() {
@@ -162,13 +193,16 @@ class TeamLocationService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val prevTeamId = teamId
-                intervalSec = intent.getIntExtra(EXTRA_INTERVAL_SEC, 5).coerceIn(3, 30)
+                intervalSec = TeamLocationPublishPolicy.sanitizeIntervalSec(
+                    intent.getIntExtra(EXTRA_INTERVAL_SEC, TeamLocationPublishPolicy.DEFAULT_INTERVAL_SEC),
+                )
                 autoStopMinutes = intent.getIntExtra(EXTRA_AUTO_STOP_MIN, 0).coerceAtLeast(0)
                 teamId = intent.getStringExtra(EXTRA_TEAM_ID)
                 teamName = intent.getStringExtra(EXTRA_TEAM_NAME) ?: "Team"
                 if (!prevTeamId.isNullOrBlank() && prevTeamId != teamId) {
                     serviceScope.launch {
                         publishMutex.withLock {
+                            resetLastPublishedLocked()
                             runCatching { TeamLocationBridge.onClear?.invoke(prevTeamId) }
                         }
                     }
@@ -230,8 +264,9 @@ class TeamLocationService : Service() {
                 startedAtMs = System.currentTimeMillis(),
             ),
         )
-        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalSec * 1000L)
-            .setMinUpdateIntervalMillis((intervalSec * 500L).coerceAtLeast(1500L))
+        val intervalMs = intervalSec * 1000L
+        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+            .setMinUpdateIntervalMillis((intervalMs / 2L).coerceAtLeast(500L))
             .build()
         runCatching {
             fusedClient.removeLocationUpdates(locationCallback)
@@ -245,7 +280,7 @@ class TeamLocationService : Service() {
                     serviceScope.launch {
                         publishMutex.withLock {
                             if (isStopping || sessionGeneration != gen) return@withLock
-                            TeamLocationBridge.onPublish?.invoke(
+                            publishIfEligibleLocked(
                                 activeTeamId,
                                 LiveMemberLocation(
                                     uid = id.first,
@@ -294,6 +329,7 @@ class TeamLocationService : Service() {
                 publishMutex.withLock {
                     if (isStopping && sessionGeneration == stopGen) {
                         clearedOnStop = true
+                        resetLastPublishedLocked()
                         if (!clearedTeamId.isNullOrBlank()) {
                             runCatching { TeamLocationBridge.onClear?.invoke(clearedTeamId) }
                         }

@@ -56,6 +56,8 @@ interface TeamBackend {
     ): TeamOpResult<GroupRecordingSession>
     suspend fun deleteCompletedSession(sessionId: String): TeamOpResult<Unit>
 
+    fun setForegroundActive(active: Boolean) = Unit
+
     fun destroy()
 }
 
